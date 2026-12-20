@@ -17,18 +17,43 @@
  *      to get the verified username.
  *
  * Pi Sign-In is enabled in the Pi Developer Console and the redirect URI
- * is registered exactly. The client ID below is public (implicit flow
+ * is registered exactly. The client IDs below are public (implicit flow
  * has no client secret) - never put any secret here.
+ *
+ * Mainnet and Testnet have separate Pi Sign-In registrations. The Testnet
+ * client ID is used ONLY on the exact sandbox hostname whose redirect URI
+ * is registered for it (humanmissions-sandbox.vercel.app); every other
+ * hostname - including production humanmissions.vercel.app - keeps using
+ * the Mainnet client ID, so production behaviour is unchanged.
  */
 (function (root) {
   'use strict';
 
   // ------------------------------------------------------------------
-  // CONFIG - the ONLY place to paste the public Pi Sign-In client ID.
+  // CONFIG - the ONLY place to paste the public Pi Sign-In client IDs.
   // ------------------------------------------------------------------
+  var MAINNET_CLIENT_ID = 'oYKtNbo4GRVnYR0vNMGzVim-czlgwekrHtHi53W8oUY';
+  var TESTNET_CLIENT_ID = 'EY6xoXKyeXAzfp1xqCMwRR8nJwHFTAHwPgy7kjqAip4';
+  // Exact Testnet sandbox hostname. Its registered redirect URI is
+  // https://humanmissions-sandbox.vercel.app/signin/callback.html - any
+  // other hostname would produce an unregistered redirect_uri, so the
+  // Testnet client ID must never be selected anywhere else.
+  var TESTNET_HOSTNAME = 'humanmissions-sandbox.vercel.app';
+
+  function selectClientId(hostname) {
+    return String(hostname || '').toLowerCase() === TESTNET_HOSTNAME
+      ? TESTNET_CLIENT_ID
+      : MAINNET_CLIENT_ID;
+  }
+
   var PI_SIGNIN_CONFIG = {
     // Public OAuth Client ID from Pi Developer Console (Pi Sign-In enabled).
-    clientId: 'oYKtNbo4GRVnYR0vNMGzVim-czlgwekrHtHi53W8oUY',
+    // Default/Mainnet ID; startPiSignIn() re-selects by hostname at click
+    // time via selectClientId() so the sandbox uses the Testnet ID.
+    clientId: MAINNET_CLIENT_ID,
+    mainnetClientId: MAINNET_CLIENT_ID,
+    testnetClientId: TESTNET_CLIENT_ID,
+    testnetHostname: TESTNET_HOSTNAME,
     authorizeUrl: 'https://accounts.pinet.com/oauth/authorize',
     meUrl: 'https://api.minepi.com/v2/me',
     scope: 'username',
@@ -84,14 +109,19 @@
   }
 
   function startPiSignIn() {
-    if (isPlaceholderClientId(PI_SIGNIN_CONFIG.clientId)) {
+    // Testnet client ID only on the exact sandbox hostname; Mainnet ID
+    // everywhere else (production unchanged).
+    var config = Object.assign({}, PI_SIGNIN_CONFIG, {
+      clientId: selectClientId(root.location && root.location.hostname)
+    });
+    if (isPlaceholderClientId(config.clientId)) {
       // Client ID not supplied yet: do not send the user to a broken
       // OAuth page. Tell them plainly instead.
       return { ok: false, reason: 'not-configured' };
     }
     var state = generateState();
     try { root.sessionStorage.setItem(STATE_KEY, state); } catch (e) { /* private mode */ }
-    root.location.assign(buildAuthorizeUrl(PI_SIGNIN_CONFIG, root.location.origin, state));
+    root.location.assign(buildAuthorizeUrl(config, root.location.origin, state));
     return { ok: true };
   }
 
@@ -172,6 +202,7 @@
 
   var api = {
     config: PI_SIGNIN_CONFIG,
+    selectClientId: selectClientId,
     isPlaceholderClientId: isPlaceholderClientId,
     generateState: generateState,
     buildAuthorizeUrl: buildAuthorizeUrl,
