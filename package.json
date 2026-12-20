@@ -1,1 +1,10 @@
-{"name":"humanmissions-for-pi","version":"1.0.0","private":true,"description":"Verified-human missions marketplace for Pi. Built by Isaac Ochagwu Ijachi.","scripts":{"test":"node --test tests/logic.test.js","start":"python3 -m http.server 8000"}}
+{
+  "name": "humanmissions-for-pi",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Verified-human missions marketplace for Pi. Built by Isaac Ochagwu Ijachi.",
+  "scripts": {
+    "test": "node --test tests/logic.test.js tests/pi-signin.test.js",
+    "start": "python3 -m http.server 8000"
+  }
+}

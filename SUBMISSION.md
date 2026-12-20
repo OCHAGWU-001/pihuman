@@ -26,3 +26,7 @@ Built by Isaac Ochagwu Ijachi. Deadline 5 Jan 2027 23:59 PST / 6 Jan 08:59 WAT. 
 - [ ] App wallet funded for A2U test payout; incomplete-payment handling tested
 - [ ] Replace demo seed emphasis with real funded missions; privacy/terms URLs live
 - [ ] Logo/preview images trademark-safe; demo video ≤3 min; submit before deadline
+
+## Pi Sign-In (web)
+
+Pi Sign-In is enabled in the Pi Developer Console (Production/Mainnet). The web app offers **Sign in with Pi (web)** using the official OAuth implicit flow with username scope only, CSRF state verification, and identity verification via `GET https://api.minepi.com/v2/me`. Registered redirect URI: `https://humanmissions.vercel.app/signin/callback.html`. Pi Browser SDK authentication (`username` + `payments`) and Pi payments remain available inside Pi Browser; the web sign-in flow is identity-only and never asks for a passphrase.
