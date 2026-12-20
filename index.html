@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HumanMissions for Pi — Verified humans, everywhere</title>
+<meta name="description" content="Post small real-world missions anywhere on Earth. Verified Pioneers complete them with proof and get paid in Pi.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><circle cx='50' cy='38' r='24' fill='%230f766e'/><path d='M18 92c6-24 58-24 64 0z' fill='%23f97316'/></svg>">
+<link rel="stylesheet" href="styles.css">
+<script src="https://sdk.minepi.com/pi-sdk.js"></script>
+</head><body>
+<header class="topbar">
+  <a class="brand" href="#top"><span class="logo">◉</span><span>HumanMissions<small>for Pi</small></span></a>
+  <nav><a href="#board">Missions</a><a href="#how">How it works</a><a href="#safety">Safety</a></nav>
+  <button id="authBtn" class="btn small">Sign in with Pi</button>
+</header>
+<div id="modeBanner" class="banner">Demo mode outside Pi Browser — browse and test the flow. Real Pi sign-in and payments activate inside Pi Browser.</div>
+<main id="top">
+<section class="hero">
+  <div>
+    <p class="eyebrow">🌍 60M+ verified humans · one mission board</p>
+    <h1>Need a real human, anywhere on Earth?</h1>
+    <p class="lead">Post a small real-world mission. A verified Pioneer near that place completes it with proof — and gets paid in Pi.</p>
+    <div class="heroActions"><a class="btn primary" href="#post">Post a mission</a><a class="btn ghost" href="#board">Find a mission</a></div>
+    <div class="stats"><div><strong id="statMissions">8</strong><span>demo missions</span></div><div><strong>40+</strong><span>countries in reach</span></div><div><strong>5%</strong><span>simple platform fee</span></div></div>
+  </div>
+  <div class="heroCard" aria-label="Example mission">
+    <span class="pill demo">DEMO</span><h3>“Is this shop open right now?”</h3>
+    <p>📍 Lagos, Nigeria · Photo proof · English / Pidgin</p>
+    <div class="proof">✓ Verified human &nbsp; ✓ Time-stamped proof &nbsp; ✓ Paid in Pi</div>
+    <div class="reward">Reward <strong>2 Pi</strong></div>
+  </div>
+</section>
+
+<section class="section" style="padding-top:0"><div class="useCases">
+<span>✓ Verified-human missions</span><span>📍 Proof-of-presence</span><span>⭐ Reputation</span><span>🗣️ Local-language missions</span><span>🛡️ Anti-scam: never ask passphrase</span><span>🤖 Real-human checks AI can't do</span>
+</div></section>
+<section id="board" class="section">
+  <div class="sectionHead"><div><p class="eyebrow">Mission board</p><h2>Open missions worldwide</h2></div><p class="muted">Seed missions are clearly labelled DEMO until real funded missions go live on Mainnet.</p></div>
+  <div class="filters">
+    <input id="q" type="search" placeholder="Search missions, cities, languages…" aria-label="Search missions">
+    <select id="countryFilter" aria-label="Country"></select>
+    <select id="categoryFilter" aria-label="Category"></select>
+    <select id="languageFilter" aria-label="Language"></select>
+  </div>
+  <div id="missionGrid" class="grid"></div>
+  <p id="empty" class="empty" hidden>No missions match. Try another country or post the first one.</p>
+</section>
+
+<section id="how" class="section alt">
+  <p class="eyebrow">How it works</p><h2>From question to proof in three steps</h2>
+  <div class="steps">
+    <article><span>1</span><h3>Post & fund</h3><p>Describe the mission, place, language and reward. Fund it in Pi through the official Pi SDK.</p></article>
+    <article><span>2</span><h3>Human completes</h3><p>A verified Pioneer claims it and submits photo, text or voice proof from the real world.</p></article>
+    <article><span>3</span><h3>Approve & pay</h3><p>You approve honest proof. The Pioneer is paid in Pi and both reputations grow.</p></article>
+  </div>
+  <div class="useCases"><span>🏪 Shop verification</span><span>🏷️ Shelf prices</span><span>🗣️ Translation</span><span>📱 App testing</span><span>🌾 Local market prices</span><span>🤖 AI data checks</span></div>
+</section>
+
+<section id="post" class="section split">
+  <div><p class="eyebrow">Post a mission</p><h2>Ask the world. Pay in Pi.</h2>
+  <p class="muted">Safe, legal, honest missions only. Never ask for passwords, seed phrases, OTPs, fake reviews or anything harmful.</p>
+  <div class="profileCard"><h3>Your reputation</h3><div id="profileBox"></div></div></div>
+  <form id="missionForm" class="form">
+    <label>Title<input name="title" required placeholder="Verify a pharmacy is open in Accra"></label>
+    <label>What exactly should the human do?<textarea name="description" required rows="4" placeholder="Go to the location, confirm opening hours, upload a clear photo of the entrance and price board…"></textarea></label>
+    <div class="row"><label>Category<select name="category" id="categoryInput"></select></label><label>Reward (Pi)<input name="reward" type="number" min="0.1" max="1000" step="0.1" value="2" required></label></div>
+    <div class="row"><label>Country<input name="country" required placeholder="Ghana"></label><label>City / area<input name="city" required placeholder="Accra"></label></div>
+    <div class="row"><label>Language<input name="language" required placeholder="English"></label><label>Deadline<input name="deadline" type="date" required></label></div>
+    <p id="fundingNote" class="muted"></p>
+    <button class="btn primary wide" type="submit">Create mission & fund with Pi</button>
+    <p id="formMsg" role="status"></p>
+  </form>
+</section>
+
+<section id="safety" class="section alt">
+  <p class="eyebrow">Trust & safety</p><h2>Built for real humans, not scams</h2>
+  <div class="steps">
+    <article><h3>Pi authentication only</h3><p>No email or third-party login. Identity comes from the Pi SDK and is verified server-side.</p></article>
+    <article><h3>Proof before pay</h3><p>Photo/text/voice proof, poster approval, dispute window and reputation on both sides.</p></article>
+    <article><h3>Hard bans</h3><p>No gambling, adult content, fake reviews, credential requests, weapons, drugs or illegal missions.</p></article>
+  </div>
+</section>
+</main>
+<footer>
+  <p><strong>HumanMissions for Pi</strong> · Built by Isaac Ochagwu Ijachi</p>
+  <p><a href="privacy.html">Privacy</a> · <a href="terms.html">Terms</a> · This app works on Pi Network. Not affiliated with or endorsed by Pi Core Team.</p>
+</footer>
+
+<dialog id="detailDialog"><button class="close" id="closeDetail" aria-label="Close">×</button><div id="detailBody"></div></dialog>
+<div id="toast" role="status"></div>
+<script src="logic.js"></script><script src="app.js"></script>
+</body></html>

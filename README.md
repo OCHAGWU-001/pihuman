@@ -1,0 +1,39 @@
+# HumanMissions for Pi
+### Verified humans, everywhere. Need a real human, anywhere on Earth?
+Built by **Isaac Ochagwu Ijachi** for the Pi Next Hackathon (deadline 5 Jan 2027 23:59 PST).
+
+> Naming: internal codename “PiHuman”. Public name is **HumanMissions for Pi** because Pi trademark guidance says app names may not be “Pi App_Name” and including Pi requires the “App_Name for Pi/on Pi” form + licence. Original logo/branding; not affiliated with Pi Core Team. See RESEARCH.md.
+
+## What it does
+Anyone, a business or an AI builder posts a small real-world mission anywhere — verify a shop is open, photograph shelf prices, translate to a local language, test an app, check local market prices. A verified Pioneer near that place claims it, submits proof-of-presence (photo/text/voice + time + place), the poster approves, and the Pioneer is paid in Pi.
+
+**Differentiators:** verified-human missions · proof-of-presence · reputation both sides · local-language missions · anti-scam safeguards (never ask passphrase/OTP) · real-human checks AI cannot do · escrow-style funding before work · Pi in the core loop twice (fund + payout).
+
+## Run locally (demo mode)
+```bash
+npm start          # http://localhost:8000
+npm test           # 5 core-logic tests
+```
+Outside Pi Browser the app runs in clearly-labelled **demo mode**: seed missions are marked DEMO, funding/payout are simulated, no real Pi moves.
+
+## Pi integration (real)
+- Frontend loads `https://sdk.minepi.com/pi-sdk.js`, `Pi.init({version:'2.0', sandbox})` (sandbox on localhost/`?sandbox`, production `sandbox:false`).
+- `Pi.authenticate(['username','payments'], onIncompletePayment)`; identity verified server-side via `GET /v2/me`.
+- Poster funds mission: `Pi.createPayment` (U2A, reward + 5% fee) → `POST /api/payments/approve` → blockchain → `POST /api/payments/complete`.
+- Pioneer payout: App-to-User `POST /v2/payments` from server only, guarded by `ADMIN_SECRET`, after poster approval/dispute decision; app wallet must be funded and blockchain tx submitted, then completed.
+- Server API key only in `PI_API_KEY` env var (see `.env.example`), never client-side, never committed.
+
+Docs: Payments https://developers.minepi.com/docs/accept-payment/Payments · Platform API https://developers.minepi.com/docs/api-reference/PlatformAPI · Build an App https://developers.minepi.com/docs/build-first-app/BuildAnApp · Mainnet listing https://developers.minepi.com/docs/build-first-app/MainnetListing · Production https://developers.minepi.com/docs/build-first-app/Production · Trademark https://minepi.com/blog/pi-trademark-usage/
+
+## Architecture
+Vanilla HTML/CSS/JS (low-end Android + slow-network friendly, no framework, system fonts) + Vercel serverless functions in `api/` + `logic.js` shared/tested core (filters, validation, anti-scam terms, fee, reputation, status transitions). State is localStorage in this MVP; production roadmap: hosted DB (e.g. Supabase free tier) for missions/proof/reputation, object storage for proof media, moderation queue, notifications via Pi in-app notifications scope.
+
+## Deploy (free, no card)
+1. **Vercel Hobby** (recommended): import repo, set env `PI_API_KEY`, `ADMIN_SECRET`, deploy. Domain must NOT start with “pi”.
+2. Alternatives: Cloudflare Pages + Functions, Netlify free tier (adapt `api/` handlers).
+3. In Pi Developer Portal: register app, set production URL, place `validation-key.txt` at domain root, test a real U2A payment in Pi Browser, then apply Mainnet listing (developer KYC required).
+
+## Safety
+Pi authentication only, Pi-only transactions, banned mission categories enforced in validation, proof before pay, dispute window, privacy/terms pages included, minimal data collection.
+
+See `RESEARCH.md` (community/judging research), `SUBMISSION.md` (hackathon draft + demo script), `docs/REGISTRATION.md` (exact fields needed from Isaac).
