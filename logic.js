@@ -45,5 +45,11 @@
   }
   const TRANSITIONS = {open:['claimed','cancelled'], claimed:['submitted','open','cancelled'], submitted:['approved','claimed'], approved:['paid'], paid:[], cancelled:[]};
   function canTransition(from,to){ return (TRANSITIONS[from]||[]).includes(to); }
-  return {CATEGORIES,BANNED,FEE_RATE,filterMissions,safetyCheck,validateMission,fundingAmount,reputation,canTransition};
+  // Pi Testnet sandbox detection: staging/sandbox hostnames, localhost, or ?sandbox.
+  // Production hostnames contain none of these markers and stay sandbox:false.
+  function isSandboxHost(hostname, search){
+    const h=String(hostname||'').toLowerCase();
+    return h==='localhost'||h==='127.0.0.1'||h.includes('sandbox')||h.includes('staging')||new URLSearchParams(search||'').has('sandbox');
+  }
+  return {isSandboxHost,CATEGORIES,BANNED,FEE_RATE,filterMissions,safetyCheck,validateMission,fundingAmount,reputation,canTransition};
 });
