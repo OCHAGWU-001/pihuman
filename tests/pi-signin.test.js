@@ -9,6 +9,36 @@ test('public client ID is configured (not a placeholder)', () => {
   assert.equal(PiSignIn.isPlaceholderClientId(''), true);
 });
 
+test('Testnet client ID is selected only on the exact sandbox hostname', () => {
+  const mainnet = 'oYKtNbo4GRVnYR0vNMGzVim-czlgwekrHtHi53W8oUY';
+  const testnet = 'EY6xoXKyeXAzfp1xqCMwRR8nJwHFTAHwPgy7kjqAip4';
+  assert.equal(PiSignIn.config.mainnetClientId, mainnet);
+  assert.equal(PiSignIn.config.testnetClientId, testnet);
+  assert.equal(PiSignIn.config.clientId, mainnet); // default stays Mainnet
+  assert.equal(PiSignIn.selectClientId('humanmissions-sandbox.vercel.app'), testnet);
+  assert.equal(PiSignIn.selectClientId('HUMANMISSIONS-SANDBOX.VERCEL.APP'), testnet);
+  // Production and every other hostname keep the Mainnet ID - including
+  // other sandbox/staging-looking hosts, whose redirect URIs are not
+  // registered for the Testnet client.
+  assert.equal(PiSignIn.selectClientId('humanmissions.vercel.app'), mainnet);
+  assert.equal(PiSignIn.selectClientId('humanmissionsfor9473.pinet.com'), mainnet);
+  assert.equal(PiSignIn.selectClientId('humanmissionsfor8800.pinet.com'), mainnet);
+  assert.equal(PiSignIn.selectClientId('app-git-staging-user.vercel.app'), mainnet);
+  assert.equal(PiSignIn.selectClientId('localhost'), mainnet);
+  assert.equal(PiSignIn.selectClientId(''), mainnet);
+  assert.equal(PiSignIn.selectClientId(undefined), mainnet);
+});
+
+test('sandbox authorize URL carries the Testnet client ID and sandbox redirect', () => {
+  const url = new URL(PiSignIn.buildAuthorizeUrl(
+    { ...PiSignIn.config, clientId: PiSignIn.selectClientId('humanmissions-sandbox.vercel.app') },
+    'https://humanmissions-sandbox.vercel.app',
+    'abc123state'
+  ));
+  assert.equal(url.searchParams.get('client_id'), 'EY6xoXKyeXAzfp1xqCMwRR8nJwHFTAHwPgy7kjqAip4');
+  assert.equal(url.searchParams.get('redirect_uri'), 'https://humanmissions-sandbox.vercel.app/signin/callback.html');
+});
+
 test('authorize URL follows the official implicit flow', () => {
   const url = new URL(PiSignIn.buildAuthorizeUrl(
     { ...PiSignIn.config, clientId: 'test-client' },
