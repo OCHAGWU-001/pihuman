@@ -4,6 +4,8 @@ Built by **Isaac Ochagwu Ijachi** for the Pi Next Hackathon (deadline 5 Jan 2027
 
 **Repository:** https://github.com/OCHAGWU-001/pihuman
 
+**Live app:** https://humanmissions.vercel.app (deployed 20 Dec 2026, Vercel Hobby; demo mode labelled outside Pi Browser)
+
 > Naming: internal codename “PiHuman”. Public name is **HumanMissions for Pi** because Pi trademark guidance says app names may not be “Pi App_Name” and including Pi requires the “App_Name for Pi/on Pi” form + licence. Original logo/branding; not affiliated with Pi Core Team. See RESEARCH.md.
 
 ## What it does

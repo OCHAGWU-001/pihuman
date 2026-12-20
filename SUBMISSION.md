@@ -7,7 +7,7 @@ Built by Isaac Ochagwu Ijachi. Deadline 5 Jan 2027 23:59 PST / 6 Jan 08:59 WAT. 
 - **Description:** HumanMissions turns Pi's KYC-verified global community into a verified-human mission network. Anyone, a business or an AI builder posts a small real-world mission anywhere — verify a shop is open, photograph shelf prices, translate to Pidgin/Hausa/Tagalog, test an app on a low-end phone, check today's market price. A Pioneer near that place claims it, submits proof-of-presence, the poster approves, and the Pioneer is paid in Pi. Funding uses Pi SDK User-to-App payments with server approval/completion; rewards pay out App-to-User. Reputation, local-language filters, anti-scam safeguards and proof-before-pay keep it trustworthy. In the AI age, authenticity is the product — and Pi already has the verified humans.
 - **Why it wins / hackathon fit:** innovation (proof-of-presence missions, not another marketplace/game), usefulness (businesses, AI builders, researchers, Pioneers earning Pi), UX (mobile-first, low-end Android, one clear job), technical (Pi auth verified server-side, U2A funding + A2U payout, incomplete-payment handling), adoption (every mission creates a poster + earner + real Pi transaction; local commerce in 200+ countries).
 - **Differentiators:** verified-human missions · proof-of-presence · reputation · local-language missions · anti-scam (never ask passphrase) · real-human checks AI can't do.
-- **Links to fill:** Mainnet app URL / Pi Browser link: TBD after deploy+portal · Repo: https://github.com/OCHAGWU-001/pihuman · Demo video: TBD (≤3 min)
+- **Links to fill:** Live app URL: https://humanmissions.vercel.app · Mainnet/Pi Browser link: TBD after Developer Portal + Mainnet listing · Repo: https://github.com/OCHAGWU-001/pihuman · Demo video: TBD (≤3 min)
 
 ## Demo video script (≤3 min)
 0:00 Hook: “AI can write anything. It cannot tell you if this shop in Lagos is open right now. A verified human can.”
@@ -21,7 +21,7 @@ Built by Isaac Ochagwu Ijachi. Deadline 5 Jan 2027 23:59 PST / 6 Jan 08:59 WAT. 
 ## Pre-submit checklist
 - [ ] Isaac Pi account + developer profile + KYC status confirmed
 - [ ] Register Pi Next + app in Developer Portal; API key into hosting env via secure flow
-- [ ] Deploy HTTPS domain not starting with “pi”; validation-key.txt live
+- [x] Deploy HTTPS https://humanmissions.vercel.app (not starting with “pi”) · [ ] validation-key.txt live
 - [ ] Sandbox test, then production sandbox:false, real small U2A payment end-to-end
 - [ ] App wallet funded for A2U test payout; incomplete-payment handling tested
 - [ ] Replace demo seed emphasis with real funded missions; privacy/terms URLs live
