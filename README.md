@@ -2,6 +2,8 @@
 ### Verified humans, everywhere. Need a real human, anywhere on Earth?
 Built by **Isaac Ochagwu Ijachi** for the Pi Next Hackathon (deadline 5 Jan 2027 23:59 PST).
 
+**Repository:** https://github.com/OCHAGWU-001/pihuman
+
 > Naming: internal codename “PiHuman”. Public name is **HumanMissions for Pi** because Pi trademark guidance says app names may not be “Pi App_Name” and including Pi requires the “App_Name for Pi/on Pi” form + licence. Original logo/branding; not affiliated with Pi Core Team. See RESEARCH.md.
 
 ## What it does
