@@ -88,7 +88,7 @@ function openMission(id){
  if(L.canDeleteLocalMission(m,user?.username)){const del=document.createElement('button');del.className='btn ghost wide';del.textContent='Delete my local mission';del.onclick=()=>deleteMission(id);a.appendChild(del);}
  const claim=$('#claimBtn'); if(claim)claim.onclick=()=>{m.status='claimed';save();render();openMission(id);toast('Mission claimed. Go be the verified human 🌍');};
  const proof=$('#proofBtn'); if(proof)proof.onclick=()=>{const t=$('#proofText').value.trim();const f=$('#proofFile').files[0];if(t.length<10&&!f)return toast('Add proof text or a photo first.');m.proof=t+(f?` [file: ${f.name}]`:'');m.status='submitted';save();render();openMission(id);toast('Proof submitted for approval ✓');};
- const appr=$('#approveBtn'); if(appr)appr.onclick=async()=>{await payout(m);m.status='paid';save();render();openMission(id);toast('Approved. Pioneer paid in Pi 🎉 (demo simulated outside Pi Browser)');};
+ const appr=$('#approveBtn'); if(appr)appr.onclick=async()=>{await payout(m);m.status=window.Pi?'approved_pending_payout':'paid';save();render();openMission(id);toast(window.Pi?'Approved ✓ Payout queued — Pi is released automatically once the outgoing wallet is approved/funded.':'Approved. Pioneer paid in Pi 🎉 (demo simulated outside Pi Browser)');};
  $('#detailDialog').showModal();
 }
 $('#closeDetail').onclick=()=>$('#detailDialog').close();
