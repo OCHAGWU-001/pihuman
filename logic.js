@@ -109,5 +109,40 @@
     if(opts.inPiBrowser) return {authLabel,showWebSignIn:false,banner:'Inside Pi Browser ('+network+') — tap Sign in with Pi to verify your account.'+(opts.savedUsername?' Saved username is not signed in yet.':'')};
     return {authLabel,showWebSignIn:true,banner:'Regular browser ('+network+') — demo flow here; use Sign in with Pi ('+network+' web), or open the app in Pi Browser for payments.'};
   }
-  return {networkSwitcher,isSandboxHost,isPiNetHost,detectPiBrowserContext,authUiState,MAINNET_PINET_HOST,TESTNET_PINET_HOST,CATEGORIES,BANNED,FEE_RATE,filterMissions,safetyCheck,validateMission,fundingAmount,reputation,canTransition,canDeleteLocalMission,refundOnDelete};
+  // Cross-device merge: server records win by id (they carry the shared
+  // claim/proof/payout state), local-only missions (demo seed, unfunded or
+  // store-not-configured) are kept untouched. No server data = local board.
+  function mergeMissions(local, server){
+    const localList=Array.isArray(local)?local:[];
+    const serverList=(Array.isArray(server)?server:[]).filter(m=>m&&m.id);
+    if(!serverList.length) return localList;
+    const serverIds=new Set(serverList.map(m=>String(m.id)));
+    const mergedServer=serverList.map(m=>Object.assign({},m,{server:true,demo:false}));
+    const localOnly=localList.filter(m=>!serverIds.has(String(m&&m.id)));
+    return [...mergedServer,...localOnly];
+  }
+  // Server refund queue records (sanitized, no uid) merged into the local
+  // refund list by paymentId/itemId; local title is preserved, server
+  // status wins. status sent -> refund_sent_automatic, else pending.
+  function mergeRefunds(local, server){
+    const localList=Array.isArray(local)?local:[];
+    const serverList=(Array.isArray(server)?server:[]).filter(r=>r&&(r.paymentId||r.itemId));
+    if(!serverList.length) return localList;
+    const keyOf=r=>String(r.paymentId||r.itemId||'');
+    const byKey=new Map(localList.map(r=>[keyOf(r),r]));
+    for(const r of serverList){
+      const prev=byKey.get(keyOf(r))||{};
+      byKey.set(keyOf(r),Object.assign({},prev,{
+        id:prev.id||('refund-server-'+keyOf(r)),
+        itemId:r.itemId||prev.itemId, title:prev.title||'Mission refund',
+        amount:r.amount, paymentId:r.paymentId||prev.paymentId,
+        txid:r.txid||prev.txid||null,
+        status:r.status==='sent'?'refund_sent_automatic':'requested_pending_operator_payout',
+        queueStatus:r.status, attempts:r.attempts||0,
+        createdAt:prev.createdAt||r.createdAt,
+      }));
+    }
+    return [...byKey.values()];
+  }
+  return {networkSwitcher,isSandboxHost,isPiNetHost,detectPiBrowserContext,authUiState,MAINNET_PINET_HOST,TESTNET_PINET_HOST,CATEGORIES,BANNED,FEE_RATE,filterMissions,safetyCheck,validateMission,fundingAmount,reputation,canTransition,canDeleteLocalMission,refundOnDelete,mergeMissions,mergeRefunds};
 });

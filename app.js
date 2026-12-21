@@ -68,6 +68,44 @@ let inPiBrowser=L.detectPiBrowserContext({hostname:location.hostname,referrer:do
 let authVerified=false;
 let accessToken = null;
 const save=()=>localStorage.setItem('hm_missions',JSON.stringify(missions));
+// Cross-device records (optional server store): merge server missions /
+// own refunds into the local lists. Any failure or store-not-configured
+// answer keeps the device-local board exactly as before.
+async function serverFetch(path,opts){
+  const ctrl=(typeof AbortController!=='undefined')?new AbortController():null;
+  const timer=ctrl?setTimeout(()=>ctrl.abort(),10000):null;
+  try{
+    const res=await fetch(path,Object.assign({},opts||{},{signal:ctrl?ctrl.signal:undefined,
+      headers:Object.assign({'Content-Type':'application/json'},(opts&&opts.headers)||{},
+        accessToken?{Authorization:`Bearer ${accessToken}`}:{})}));
+    const data=await res.json().catch(()=>({}));
+    return {ok:res.ok,status:res.status,data};
+  }catch(e){ return {ok:false,status:0,data:{}}; }
+  finally{ if(timer) clearTimeout(timer); }
+}
+async function mergeServerMissions(){
+  const r=await serverFetch('/api/missions');
+  if(r.ok&&r.data.stored&&Array.isArray(r.data.missions)){
+    missions=L.mergeMissions(missions,r.data.missions);
+    save(); refreshFilters(); render();
+  }
+  return r;
+}
+async function mergeServerRefunds(){
+  if(!accessToken) return;
+  const r=await serverFetch('/api/refunds');
+  if(r.ok&&r.data.stored&&Array.isArray(r.data.refunds)){
+    refundRequests=L.mergeRefunds(refundRequests,r.data.refunds);
+    saveRefunds(); renderProfile();
+  }
+}
+async function serverMissionAction(action,payload){
+  const r=await serverFetch('/api/missions',{method:'POST',body:JSON.stringify(Object.assign({action},payload||{}))});
+  if(r.data&&r.data.mission){
+    missions=L.mergeMissions(missions,[r.data.mission]); save(); refreshFilters();
+  }
+  return r;
+}
 function toast(msg){const t=$('#toast');t.textContent=msg;t.classList.add('show');setTimeout(()=>t.classList.remove('show'),3400);}
 function esc(s){return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function fillSelect(el, values, all){el.innerHTML=[all,...values].map(v=>`<option>${esc(v)}</option>`).join('');}
@@ -111,6 +149,7 @@ async function deleteMission(id){
    refundRequests.unshift({id:'refund-'+Date.now(),itemId:m.id,title:m.title,amount:refund.amount,paymentId:refund.paymentId,txid:refund.txid,status,createdAt:new Date().toISOString()});
    saveRefunds();
  }
+ if(m.server&&accessToken) await serverMissionAction('delete',{missionId:m.id}).catch(()=>{});
  missions=missions.filter(x=>x.id!==id); save(); refreshFilters(); render();
  const d=$('#detailDialog'); if(d.open) d.close();
  toast(refund.refundNeeded?`Mission deleted. ${REFUND_LABELS[status]||status}`:'Mission deleted from this device.');
@@ -133,12 +172,35 @@ function openMission(id){
  const a=$('#detailActions');
  if(m.status==='open') a.innerHTML=`<button class="btn primary wide" id="claimBtn">Claim this mission</button>`;
  else if(m.status==='claimed') a.innerHTML=`<label><strong>Submit proof</strong><textarea id="proofText" rows="3" placeholder="Describe proof: photo taken at place + time, prices seen, translation…"></textarea></label><input type="file" id="proofFile" accept="image/*,audio/*"><button class="btn primary wide" id="proofBtn">Submit proof</button>`;
- else if(m.status==='submitted') a.innerHTML=`<button class="btn primary wide" id="approveBtn">Approve proof & release Pi</button><p class="muted">Poster approval triggers App-to-User Pi payout on Mainnet. Demo mode simulates it.</p>`;
+ else if(m.status==='submitted'||m.status==='approved_pending_payout') a.innerHTML=`<button class="btn primary wide" id="approveBtn">${m.status==='approved_pending_payout'?'Retry payout':'Approve proof & release Pi'}</button><p class="muted">${m.status==='approved_pending_payout'?'Proof approved — payout queued but not sent yet (outgoing wallet pending). Retrying can never double-pay.':'Poster approval triggers the automatic App-to-User Pi payout to the Pioneer who claimed this mission.'}</p>`;
  else a.innerHTML=`<p class="proof">Status: ${esc(m.status)}</p>`;
  if(L.canDeleteLocalMission(m,user?.username)){const del=document.createElement('button');del.className='btn ghost wide';del.textContent='Delete my local mission';del.onclick=()=>deleteMission(id);a.appendChild(del);}
- const claim=$('#claimBtn'); if(claim)claim.onclick=()=>{m.status='claimed';save();render();openMission(id);toast('Mission claimed. Go be the verified human 🌍');};
- const proof=$('#proofBtn'); if(proof)proof.onclick=()=>{const t=$('#proofText').value.trim();const f=$('#proofFile').files[0];if(t.length<10&&!f)return toast('Add proof text or a photo first.');m.proof=t+(f?` [file: ${f.name}]`:'');m.status='submitted';save();render();openMission(id);toast('Proof submitted for approval ✓');};
- const appr=$('#approveBtn'); if(appr)appr.onclick=async()=>{await payout(m);m.status=inPiBrowser?'approved_pending_payout':'paid';save();render();openMission(id);toast(inPiBrowser?'Approved ✓ Payout queued — Pi is released automatically once the outgoing wallet is approved/funded.':'Approved. Pioneer paid in Pi 🎉 (demo simulated outside Pi Browser)');};
+ const claim=$('#claimBtn'); if(claim)claim.onclick=async()=>{
+   if(m.server){
+     if(!await ensurePiAuth()) return toast('Pi sign-in is required to claim a funded mission.');
+     const r=await serverMissionAction('claim',{missionId:m.id});
+     if(!r.ok) return toast(r.data.error||'Claim failed — mission may already be claimed.');
+     render(); openMission(id); return toast('Mission claimed. Go be the verified human 🌍');
+   }
+   m.status='claimed';save();render();openMission(id);toast('Mission claimed. Go be the verified human 🌍');};
+ const proof=$('#proofBtn'); if(proof)proof.onclick=async()=>{const t=$('#proofText').value.trim();const f=$('#proofFile').files[0];if(t.length<10&&!f)return toast('Add proof text or a photo first.');const proofText=t+(f?` [file: ${f.name}]`:'');
+   if(m.server){
+     if(!await ensurePiAuth()) return toast('Pi sign-in is required to submit proof.');
+     const r=await serverMissionAction('proof',{missionId:m.id,proof:proofText});
+     if(!r.ok) return toast(r.data.error||'Proof submission failed.');
+     render(); openMission(id); return toast('Proof submitted for approval ✓');
+   }
+   m.proof=proofText;m.status='submitted';save();render();openMission(id);toast('Proof submitted for approval ✓');};
+ const appr=$('#approveBtn'); if(appr)appr.onclick=async()=>{
+   if(m.server){
+     if(!await ensurePiAuth()) return toast('Pi sign-in is required to approve proof.');
+     appr.disabled=true; appr.textContent='Approving…';
+     const r=await serverMissionAction('approve',{missionId:m.id});
+     render(); openMission(id);
+     if(r.data.payoutSent) return toast('Approved ✓ Pioneer paid in Pi 🎉');
+     return toast(r.data.note||r.data.error||'Approved ✓ Payout queued — not sent yet; approving again retries safely and cannot double-pay.');
+   }
+   m.status=inPiBrowser?'approved_pending_payout':'paid';save();render();openMission(id);toast(inPiBrowser?'Approved ✓ Payout queued — Pi is released automatically once the outgoing wallet is approved/funded.':'Approved. Pioneer paid in Pi 🎉 (demo simulated outside Pi Browser)');};
  $('#detailDialog').showModal();
 }
 $('#closeDetail').onclick=()=>$('#detailDialog').close();
@@ -195,6 +257,7 @@ async function ensurePiAuthOnce(){
     localStorage.setItem('hm_user',JSON.stringify(user));
     authVerified=true; updateAuthUi();
     renderProfile();
+    mergeServerMissions(); mergeServerRefunds();
     return true;
   }catch(e){ accessToken=null; authVerified=false; updateAuthUi(); console.warn('Pi authenticate',e); return false; }
 }
@@ -274,10 +337,9 @@ async function fundMission(m){
     }catch(e){ console.error(e); toast('Payment could not start — nothing was charged.'); settle({ok:false}); }
   });
 }
-async function payout(m){
-  // A2U payout is server-side only; endpoint requires admin review in production.
-  try{ await fetch('/api/payments/payout',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({missionId:m.id,amount:m.reward,uid:m.claimantUid||null})}); }catch(e){}
-}
+// A2U payout is server-side only: owner approval of a stored mission
+// (POST /api/missions action=approve) pays the captured claimant uid via
+// the durable queue. The client never calls the admin payout endpoint.
 const form=$('#missionForm');
 function fundingNote(){const r=Number(form.reward.value||0);$('#fundingNote').textContent=r?`Funding total: ${L.fundingAmount(r)} Pi (${r} Pi reward + 5% fee). Pi-only, no fiat, no other tokens.`:'';}
 form.reward.addEventListener('input',fundingNote);
@@ -294,10 +356,17 @@ form.addEventListener('submit',async e=>{
   if(!funding.ok){$('#formMsg').textContent='Funding not completed — mission not posted.';return;}
   m.funding=funding;
   if(user) m.poster='@'+user.username; m.demo=!inPiBrowser;
-  missions.unshift(m); save(); refreshFilters(); render(); form.reset(); fundingNote();
-  $('#formMsg').textContent='Mission live on the board 🎉'; toast('Mission posted 🌍');
+  let storedNote='';
+  if(inPiBrowser&&funding.paymentId){
+    const r=await serverMissionAction('create',{mission:m});
+    if(r.ok&&r.data.stored){ m.server=true; }
+    else storedNote=' Saved on this device only (server store unavailable); refund still works from here.';
+  }
+  if(!missions.some(x=>x.id===m.id)) missions.unshift(m);
+  save(); refreshFilters(); render(); form.reset(); fundingNote();
+  $('#formMsg').textContent='Mission live on the board 🎉'+storedNote; toast('Mission posted 🌍');
   document.querySelector('#board').scrollIntoView({behavior:'smooth'});
   }finally{ if(btn){btn.disabled=false;btn.textContent='Create mission & fund with Pi';} }
 });
 updateAuthUi();
-refreshFilters(); render(); fundingNote(); detectPiBrowser();
+refreshFilters(); render(); fundingNote(); detectPiBrowser(); mergeServerMissions();

@@ -9,6 +9,10 @@
 // double-pay. If the outgoing wallet is not yet approved/funded/configured,
 // nothing is created and the refund stays pending with the exact blocker;
 // the approval button retries the same automatic payout once it is ready.
+// When the optional Upstash store is configured the refund is also written
+// to the durable queue (api/_queue.js) before the attempt and marked
+// sent/blocked after it; uid stays server-only in that record. Without a
+// store, stored:false and the logs-only flow is unchanged.
 function makeRefundHandler(config, depsOverride) {
   const { emitAdminAlert } = require('./_admin');
   return async (req, res) => {
@@ -44,6 +48,26 @@ function makeRefundHandler(config, depsOverride) {
       }, extra || {}), alertDeps).catch(() => {});
       await alert('refund_requested', { code: 'verified_original_payment' });
       const idempotencyKey = ('refund-' + String(paymentId)).replace(/[^A-Za-z0-9:_-]/g, '-').slice(0, 64);
+      const queue = require('./_queue');
+      const qd = { store: depsOverride && depsOverride.store,
+        env: (depsOverride && depsOverride.env) ||
+          (depsOverride && depsOverride.payoutDeps && depsOverride.payoutDeps.env) || process.env,
+        fetch: depsOverride && depsOverride.fetch, now: depsOverride && depsOverride.now };
+      const enq = await queue.enqueue(qd, { idempotencyKey, type: 'refund',
+        amount: refundAmount, itemId: String(itemId || paymentId), paymentId,
+        uid: String(me.uid), kind: `${config.payoutKind}_refund`,
+        network: payment.network || null }).catch(() => ({ stored: false, code: 'store_unavailable' }));
+      const stored = Boolean(enq.stored);
+      if (enq.conflict) return json(res, 409, { error: 'Refund idempotency key conflict; refusing to pay twice' });
+      if (enq.record && enq.record.status === 'sent') {
+        return json(res, 200, { ok: true, verifiedPayment: true, stored, refundSent: true,
+          refundStatus: 'refund_sent_automatic', paymentId,
+          refundPaymentId: enq.record.payoutPaymentId, txid: enq.record.txid,
+          amount: refundAmount, network: enq.record.network || payment.network || null,
+          queueStatus: 'sent', attempts: enq.record.attempts,
+          note: 'Refund already sent automatically; not paid again.' });
+      }
+      await queue.recordAttempt(qd, idempotencyKey).catch(() => {});
       try {
         const execute = (depsOverride && depsOverride.executePayout) ||
           require('./_a2u').executePayoutSerialized;
@@ -55,15 +79,24 @@ function makeRefundHandler(config, depsOverride) {
           deps,
           input: { itemId: String(itemId || paymentId), amount: refundAmount, uid: String(me.uid), idempotencyKey, kind: `${config.payoutKind}_refund` },
         });
+        const marked = await queue.markSent(qd, idempotencyKey, {
+          payoutPaymentId: result.paymentId, txid: result.txid,
+          network: result.network || payment.network || null, code: 'refund_sent_automatic' }).catch(() => null);
         await alert('refund_sent', { refundPaymentId: result.paymentId,
           network: result.network || payment.network || null, code: 'refund_sent_automatic' });
-        return json(res, 200, { ok: true, verifiedPayment: true, stored: false, refundSent: true,
+        return json(res, 200, { ok: true, verifiedPayment: true, stored, refundSent: true,
+          queueStatus: stored ? 'sent' : null, attempts: marked && marked.record ? marked.record.attempts : null,
           refundStatus: 'refund_sent_automatic', paymentId, refundPaymentId: result.paymentId,
           txid: result.txid, amount: refundAmount, network: result.network || payment.network || null,
           note: 'Refund approved and sent automatically as an App-to-User payout.' });
       } catch (e) {
+        const marked = await queue.markBlocked(qd, idempotencyKey, {
+          code: e.code || 'automatic_refund_blocked',
+          payoutPaymentId: (e.extra && e.extra.paymentId) || null,
+          network: (e.extra && e.extra.network) || payment.network || null }).catch(() => null);
         await alert('refund_pending', { code: e.code || 'automatic_refund_blocked' });
-        return json(res, 202, { ok: true, verifiedPayment: true, stored: false, refundSent: false,
+        return json(res, 202, { ok: true, verifiedPayment: true, stored, refundSent: false,
+          queueStatus: stored ? 'blocked' : null, attempts: marked && marked.record ? marked.record.attempts : null,
           refundStatus: 'requested_pending_operator_payout', paymentId, amount: refundAmount,
           network: payment.network || null, code: e.code || 'automatic_refund_blocked',
           note: `Automatic refund approved but not sent yet: ${e.message} Tap "Approve automatic refund" to retry once the outgoing wallet is ready; retrying can never double-pay.` });

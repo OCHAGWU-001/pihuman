@@ -117,10 +117,12 @@ function paymentSummary(p) {
   };
 }
 // GET/POST /api/admin/status — ADMIN_SECRET only (x-admin-secret header or
-// Bearer). Live snapshot, no database: network, outgoing wallet configured
-// + masked address + balance when Horizon answers in time, incomplete
-// server (A2U) payments aggregate, and which alert/config pieces are set.
-// Never returns seeds, API keys, uids or full wallet addresses.
+// Bearer). Live snapshot: network, outgoing wallet configured + masked
+// address + balance when Horizon answers in time, incomplete server (A2U)
+// payments aggregate, which alert/config pieces are set, and — when the
+// optional Upstash store is configured — refund/payout queue COUNTS only
+// (total/pending/blocked/sent, refunds/payouts). Never returns seeds, API
+// keys, uids, queue records or full wallet addresses.
 function makeAdminStatusHandler(config, depsOverride) {
   return async (req, res) => {
     const { pi, json } = (depsOverride && depsOverride.piJson) || require('./_pi');
@@ -137,7 +139,10 @@ function makeAdminStatusHandler(config, depsOverride) {
         adminSecretConfigured: Boolean(env.ADMIN_SECRET),
         piApiKeyConfigured: Boolean(env.PI_API_KEY),
         alertWebhookConfigured: Boolean(String(env.ADMIN_ALERT_WEBHOOK_URL || '').trim()),
+        storeConfigured: require('./_store').storeConfigured(env),
       },
+      store: { configured: require('./_store').storeConfigured(env) },
+      queue: { counts: null, code: null },
       outgoing: {
         configured: Boolean(String(env.PI_WALLET_SEED || '').trim()),
         seedValid: false,
@@ -169,6 +174,17 @@ function makeAdminStatusHandler(config, depsOverride) {
       }
     } else if (!seed) {
       out.outgoing.code = 'outgoing_wallet_not_configured';
+    }
+    try {
+      const q = await require('./_queue').queueCounts({
+        store: depsOverride && depsOverride.store, env,
+        fetch: depsOverride && depsOverride.fetch });
+      out.store.configured = q.configured;
+      out.config.storeConfigured = q.configured;
+      out.queue.counts = q.counts;
+      out.queue.code = q.code;
+    } catch (e) {
+      out.queue.code = 'store_unavailable';
     }
     try {
       const data = await pi('/payments/incomplete_server_payments', { method: 'GET' });
