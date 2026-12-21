@@ -11,6 +11,10 @@ const seed = [
  {id:'demo-8',demo:true,title:'Check a small business accepts Pi in Lima',description:'Visit the listed shop, politely ask if Pi is accepted, photograph any Pi sign. No purchase required.',category:'Business check',country:'Peru',city:'Lima',language:'Spanish',reward:2,status:'open',poster:'Demo poster',deadline:'2027-01-05'}
 ];
 let missions = JSON.parse(localStorage.getItem('hm_missions')||'null') || seed;
+let refundRequests = JSON.parse(localStorage.getItem('hm_refund_requests')||'[]');
+if(!Array.isArray(refundRequests)) refundRequests=[];
+const saveRefunds=()=>localStorage.setItem('hm_refund_requests',JSON.stringify(refundRequests));
+const REFUND_LABELS={requested_pending_operator_payout:'Refund requested — pending operator payout. Not sent yet.',requested_payment_unverified:'Refund requested — operator must verify the original payment first. Not sent yet.',no_refund_demo:'Demo — no real Pi paid, no refund needed.'};
 let user = JSON.parse(localStorage.getItem('hm_user')||'null');
 let accessToken = null;
 const save=()=>localStorage.setItem('hm_missions',JSON.stringify(missions));
@@ -35,19 +39,38 @@ function render(){
  document.querySelectorAll('[data-delete]').forEach(b=>b.onclick=()=>deleteMission(b.dataset.delete));
  renderProfile();
 }
-function deleteMission(id){
+async function deleteMission(id){
  const m=missions.find(x=>x.id===id);
- if(!L.canDeleteLocalMission(m,user?.username)) return toast('Only your own unclaimed local mission can be deleted.');
- if(!confirm(`Delete “${m.title}” from this device? This does not refund or cancel any Pi payment already made.`)) return;
+ const refund=L.refundOnDelete(m,user?.username);
+ if(!refund.eligible) return toast(refund.label);
+ const ask=refund.refundNeeded
+   ? `Delete “${m.title}” and request a refund of ${refund.amount} Pi? The refund is NOT instant and NOT automatic: it is paid back separately by the operator from the app outgoing wallet after checking your original payment. Pi network fees already paid cannot be returned.`
+   : `Delete “${m.title}” from this device? ${refund.label}`;
+ if(!confirm(ask)) return;
+ let status=refund.status;
+ if(refund.refundNeeded && refund.paymentId && window.Pi){
+   if(!await ensurePiAuth()) return toast('Pi sign-in is required to request this refund. Mission not deleted.');
+   try{
+     const res=await fetch('/api/payments/refund-request',{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${accessToken}`},body:JSON.stringify({itemId:m.id,paymentId:refund.paymentId,amount:refund.amount})});
+     if(res.ok){ const data=await res.json(); status=data.refundStatus||status; }
+     else if([400,401,403].includes(res.status)){ const data=await res.json().catch(()=>({})); return toast('Refund request rejected: '+(data.error||res.status)+'. Mission not deleted.'); }
+     else status='requested_payment_unverified';
+   }catch(e){ status='requested_payment_unverified'; }
+ }
+ if(refund.refundNeeded && !refundRequests.some(r=>r.itemId===m.id||(refund.paymentId&&r.paymentId===refund.paymentId))){
+   refundRequests.unshift({id:'refund-'+Date.now(),itemId:m.id,title:m.title,amount:refund.amount,paymentId:refund.paymentId,txid:refund.txid,status,createdAt:new Date().toISOString()});
+   saveRefunds();
+ }
  missions=missions.filter(x=>x.id!==id); save(); refreshFilters(); render();
  const d=$('#detailDialog'); if(d.open) d.close();
- toast('Mission deleted from this device.');
+ toast(refund.refundNeeded?`Mission deleted. ${REFUND_LABELS[status]||status}`:'Mission deleted from this device.');
 }
 function renderProfile(){
  const done=missions.filter(m=>m.status==='paid').length;
  const r=L.reputation(done, done?done*5:0, done);
- $('#profileBox').innerHTML=user?`<p><strong>@${esc(user.username)}</strong> · ${r.level}</p><p class="muted">Reputation score ${r.score}/100 · ${done} paid missions · Proof-of-presence + honest ratings build trust.</p>`
- :`<p class="muted">Sign in with Pi inside Pi Browser to build reputation. Demo mode: explore freely — we will NEVER ask your passphrase, OTP or password.</p>`;
+ const refundsHtml=refundRequests.length?`<h3>My refund requests</h3>`+refundRequests.map(r=>`<p class="muted">“${esc(r.title)}” · ${r.amount} Pi · ${esc(REFUND_LABELS[r.status]||r.status)}</p>`).join(''):'';
+ $('#profileBox').innerHTML=(user?`<p><strong>@${esc(user.username)}</strong> · ${r.level}</p><p class="muted">Reputation score ${r.score}/100 · ${done} paid missions · Proof-of-presence + honest ratings build trust.</p>`
+ :`<p class="muted">Sign in with Pi inside Pi Browser to build reputation. Demo mode: explore freely — we will NEVER ask your passphrase, OTP or password.</p>`)+refundsHtml;
 }
 function openMission(id){
  const m=missions.find(x=>x.id===id); if(!m)return;
@@ -110,25 +133,26 @@ async function signIn(){
 $('#authBtn').onclick=signIn;
 async function fundMission(m){
   const amount=L.fundingAmount(m.reward);
-  if(!window.Pi){ toast(`Demo funding simulated: ${amount} Pi (reward + 5% fee). Real funding in Pi Browser.`); return true; }
-  if(!await ensurePiAuth()){ toast('Pi sign-in is required to fund this mission. Nothing was posted.'); return false; }
+  if(!window.Pi){ toast(`Demo funding simulated: ${amount} Pi (reward + 5% fee). Real funding in Pi Browser.`); return {ok:true,demo:true,amount}; }
+  if(!await ensurePiAuth()){ toast('Pi sign-in is required to fund this mission. Nothing was posted.'); return {ok:false}; }
   return new Promise((resolve)=>{
+    let paymentId=null;
     Pi.createPayment({amount,memo:`Fund mission: ${m.title}`.slice(0,120),metadata:{missionId:m.id,kind:'mission_funding'}},{
-      onReadyForServerApproval: async paymentId=>{
+      onReadyForServerApproval: async pid=>{ paymentId=pid;
         try{
-          const res=await fetch('/api/payments/approve',{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${accessToken}`},body:JSON.stringify({paymentId})});
+          const res=await fetch('/api/payments/approve',{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${accessToken}`},body:JSON.stringify({paymentId:pid})});
           if(!res.ok) throw new Error('Server approval failed ('+res.status+')');
-        }catch(e){ console.error(e); toast('Payment approval failed — mission not funded.'); resolve(false); }
+        }catch(e){ console.error(e); toast('Payment approval failed — mission not funded.'); resolve({ok:false}); }
       },
-      onReadyForServerCompletion: async (paymentId,txid)=>{
+      onReadyForServerCompletion: async (pid,txid)=>{
         try{
-          const res=await fetch('/api/payments/complete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paymentId,txid})});
+          const res=await fetch('/api/payments/complete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paymentId:pid,txid})});
           if(!res.ok) throw new Error('Server completion failed ('+res.status+')');
-          resolve(true);
-        }catch(e){ console.error(e); toast('Payment completion could not be confirmed — mission not posted.'); resolve(false); }
+          resolve({ok:true,paymentId:pid,txid,amount,network:sandbox?'testnet':'mainnet'});
+        }catch(e){ console.error(e); toast('Payment completion could not be confirmed — mission not posted.'); resolve({ok:false}); }
       },
-      onCancel:()=>{toast('Payment cancelled — mission not funded.');resolve(false);},
-      onError:(e)=>{console.error(e);toast('Payment error — mission not funded.');resolve(false);}
+      onCancel:()=>{toast('Payment cancelled — mission not funded.');resolve({ok:false});},
+      onError:(e)=>{console.error(e);toast('Payment error — mission not funded.');resolve({ok:false});}
     });
   });
 }
@@ -145,8 +169,9 @@ form.addEventListener('submit',async e=>{
   const v=L.validateMission(m);
   if(!v.ok){$('#formMsg').textContent=v.errors.join(' ');return;}
   m.id='m-'+Date.now(); m.status='open'; m.poster='Demo poster'; m.demo=!window.Pi;
-  const funded=await fundMission(m);
-  if(!funded){$('#formMsg').textContent='Funding not completed — mission not posted.';return;}
+  const funding=await fundMission(m);
+  if(!funding.ok){$('#formMsg').textContent='Funding not completed — mission not posted.';return;}
+  m.funding=funding;
   if(user) m.poster='@'+user.username; m.demo=!window.Pi;
   missions.unshift(m); save(); refreshFilters(); render(); form.reset(); fundingNote();
   $('#formMsg').textContent='Mission live on the board 🎉'; toast('Mission posted 🌍');
