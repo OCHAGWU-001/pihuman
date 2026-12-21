@@ -33,6 +33,9 @@ document.addEventListener('click',async e=>{
 });
 
 let user = JSON.parse(localStorage.getItem('hm_user')||'null');
+const sandbox=L.isSandboxHost(location.hostname,location.search);
+let inPiBrowser=L.detectPiBrowserContext({hostname:location.hostname,referrer:document.referrer,ancestorOrigins:Array.from(location.ancestorOrigins||[]),userAgent:navigator.userAgent});
+let authVerified=false;
 let accessToken = null;
 const save=()=>localStorage.setItem('hm_missions',JSON.stringify(missions));
 function toast(msg){const t=$('#toast');t.textContent=msg;t.classList.add('show');setTimeout(()=>t.classList.remove('show'),3400);}
@@ -65,7 +68,7 @@ async function deleteMission(id){
    : `Delete “${m.title}” from this device? ${refund.label}`;
  if(!confirm(ask)) return;
  let status=refund.status;
- if(refund.refundNeeded && refund.paymentId && window.Pi){
+ if(refund.refundNeeded && refund.paymentId && inPiBrowser){
    if(!await ensurePiAuth()) return toast('Pi sign-in is required to request this refund. Mission not deleted.');
    try{
      const res=await fetch('/api/payments/refund-request',{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${accessToken}`},body:JSON.stringify({itemId:m.id,paymentId:refund.paymentId,amount:refund.amount})});
@@ -86,7 +89,7 @@ function renderProfile(){
  const done=missions.filter(m=>m.status==='paid').length;
  const r=L.reputation(done, done?done*5:0, done);
  const refundsHtml=refundRequests.length?`<h3>My refund requests</h3>`+refundRequests.map(r=>`<p class="muted">“${esc(r.title)}” · ${r.amount} Pi · ${esc(REFUND_LABELS[r.status]||r.status)}${r.status==='requested_pending_operator_payout'&&r.paymentId?` <button class="btn small" data-approve-refund="${esc(r.id)}">Approve automatic refund</button>`:''}</p>`).join(''):'';
- $('#profileBox').innerHTML=(user?`<p><strong>@${esc(user.username)}</strong> · ${r.level}</p><p class="muted">Reputation score ${r.score}/100 · ${done} paid missions · Proof-of-presence + honest ratings build trust.</p>`
+ $('#profileBox').innerHTML=(user?`<p><strong>@${esc(user.username)}</strong>${authVerified?'':' · saved username — not signed in yet'} · ${r.level}</p><p class="muted">Reputation score ${r.score}/100 · ${done} paid missions · Proof-of-presence + honest ratings build trust.</p>`
  :`<p class="muted">Sign in with Pi inside Pi Browser to build reputation. Demo mode: explore freely — we will NEVER ask your passphrase, OTP or password.</p>`)+refundsHtml;
 }
 function openMission(id){
@@ -105,15 +108,32 @@ function openMission(id){
  if(L.canDeleteLocalMission(m,user?.username)){const del=document.createElement('button');del.className='btn ghost wide';del.textContent='Delete my local mission';del.onclick=()=>deleteMission(id);a.appendChild(del);}
  const claim=$('#claimBtn'); if(claim)claim.onclick=()=>{m.status='claimed';save();render();openMission(id);toast('Mission claimed. Go be the verified human 🌍');};
  const proof=$('#proofBtn'); if(proof)proof.onclick=()=>{const t=$('#proofText').value.trim();const f=$('#proofFile').files[0];if(t.length<10&&!f)return toast('Add proof text or a photo first.');m.proof=t+(f?` [file: ${f.name}]`:'');m.status='submitted';save();render();openMission(id);toast('Proof submitted for approval ✓');};
- const appr=$('#approveBtn'); if(appr)appr.onclick=async()=>{await payout(m);m.status=window.Pi?'approved_pending_payout':'paid';save();render();openMission(id);toast(window.Pi?'Approved ✓ Payout queued — Pi is released automatically once the outgoing wallet is approved/funded.':'Approved. Pioneer paid in Pi 🎉 (demo simulated outside Pi Browser)');};
+ const appr=$('#approveBtn'); if(appr)appr.onclick=async()=>{await payout(m);m.status=inPiBrowser?'approved_pending_payout':'paid';save();render();openMission(id);toast(inPiBrowser?'Approved ✓ Payout queued — Pi is released automatically once the outgoing wallet is approved/funded.':'Approved. Pioneer paid in Pi 🎉 (demo simulated outside Pi Browser)');};
  $('#detailDialog').showModal();
 }
 $('#closeDetail').onclick=()=>$('#detailDialog').close();
 ['q','countryFilter','categoryFilter','languageFilter'].forEach(id=>$('#'+id).addEventListener('input',render));
 
 // Pi SDK — real calls, graceful demo outside Pi Browser
-const sandbox = L.isSandboxHost(location.hostname, location.search);
-{const sw=L.networkSwitcher(sandbox);if(sandbox)document.title='[TESTNET] '+document.title;const b=document.createElement('div');b.style.cssText='background:'+(sandbox?'#7c3aed':'#4c1d95')+';color:#fff;text-align:center;padding:8px;font-weight:700';b.append(document.createTextNode(sw.label+' '));const a=document.createElement('a');a.href=sw.href;a.textContent=sw.linkText;a.style.cssText='color:#fff;text-decoration:underline';b.append(a);document.body.prepend(b);const sb=document.querySelector('#piSignInBtn');if(sb){sb.textContent=sw.signInLabel;sb.title='Sign in with your Pi account on '+sw.network+' (web, outside Pi Browser). Same Pi username; network is set by this separate app.';}}
+function updateAuthUi(){
+  const ui=L.authUiState({savedUsername:user&&user.username,verifiedUsername:authVerified&&user&&user.username,inPiBrowser,sandbox});
+  const ab=document.querySelector('#authBtn'); if(ab)ab.textContent=ui.authLabel;
+  const wb=document.querySelector('#piSignInBtn'); if(wb){wb.hidden=!ui.showWebSignIn;wb.style.display=ui.showWebSignIn?'':'none';}
+  const banner=document.querySelector('#modeBanner'); if(banner)banner.textContent=ui.banner;
+  return ui;
+}
+{const sw=L.networkSwitcher(sandbox);if(sandbox&&!document.title.startsWith('[TESTNET]'))document.title='[TESTNET] '+document.title;const b=document.createElement('div');b.className='networkBanner';b.style.cssText='background:'+(sandbox?'#7c3aed':'#4c1d95')+';color:#fff;text-align:center;padding:8px;font-weight:700';b.append(document.createTextNode(sw.label+' '));const a=document.createElement('a');a.href=sw.href;a.target=sw.target;a.rel='noopener';a.textContent=sw.linkText;a.style.cssText='color:#fff;text-decoration:underline';a.onclick=e=>{try{if(window.top&&window.top!==window){e.preventDefault();window.top.location.href=sw.href;}}catch(err){}};b.append(a);document.body.prepend(b);const sb=document.querySelector('#piSignInBtn');if(sb){sb.textContent=sw.signInLabel;sb.title='Sign in with your Pi account on '+sw.network+' (web, outside Pi Browser). Same Pi username; network is set by this separate app.';}updateAuthUi();}
+async function detectPiBrowser(){
+  if(inPiBrowser){updateAuthUi();return true;}
+  if(!window.Pi||!await initPi()){updateAuthUi();return false;}
+  try{
+    const checks=[];
+    if(Pi.getPiHostAppInfo)checks.push(Pi.getPiHostAppInfo().then(info=>/pi/i.test(String(info&&info.hostApp||''))));
+    if(Pi.nativeFeaturesList)checks.push(Pi.nativeFeaturesList().then(features=>Array.isArray(features)));
+    if(checks.length)inPiBrowser=await Promise.race([Promise.allSettled(checks).then(rs=>rs.some(r=>r.status==='fulfilled'&&r.value)),new Promise(r=>setTimeout(()=>r(false),1500))]);
+  }catch(e){}
+  updateAuthUi();return inPiBrowser;
+}
 let piInitPromise=null;
 function initPi(){
   if(!window.Pi) return Promise.resolve(false);
@@ -130,7 +150,7 @@ async function ensurePiAuth(){
   return authInFlight;
 }
 async function ensurePiAuthOnce(){
-  if(!window.Pi) return false;
+  if(!window.Pi||(!inPiBrowser&&!await detectPiBrowser())) return false;
   if(accessToken) return true;
   // A restored username is not an auth session: accessToken is memory-only,
   // so authenticate again before any payment after a reload.
@@ -143,13 +163,13 @@ async function ensurePiAuthOnce(){
     const data=res.ok?await res.json():null;
     user={username:data?.username||auth.user.username,uid:data?.uid||auth.user.uid};
     localStorage.setItem('hm_user',JSON.stringify(user));
-    $('#authBtn').textContent='@'+user.username; $('#modeBanner').textContent='Signed in with Pi ✓ Real Pi payments enabled in Pi Browser.';
+    authVerified=true; updateAuthUi();
     renderProfile();
     return true;
-  }catch(e){ accessToken=null; console.warn('Pi authenticate',e); return false; }
+  }catch(e){ accessToken=null; authVerified=false; updateAuthUi(); console.warn('Pi authenticate',e); return false; }
 }
 async function signIn(){
-  if(!window.Pi) return toast('Open inside Pi Browser for real Pi sign-in. Demo mode active.');
+  if(!inPiBrowser&&!await detectPiBrowser()) return toast('Open inside Pi Browser for SDK sign-in, or use the web sign-in button here.');
   if(await ensurePiAuth()) toast('Welcome, Pioneer @'+user.username);
   else toast('Pi sign-in failed. Please try again in Pi Browser.');
 }
@@ -184,7 +204,7 @@ async function paymentPost(path,body){
 }
 async function fundMission(m){
   const amount=L.fundingAmount(m.reward);
-  if(!window.Pi){ toast(`Demo funding simulated: ${amount} Pi (reward + 5% fee). Real funding in Pi Browser.`); return {ok:true,demo:true,amount}; }
+  if(!inPiBrowser){ toast(`Demo funding simulated: ${amount} Pi (reward + 5% fee). Real funding in Pi Browser.`); return {ok:true,demo:true,amount}; }
   if(paymentInFlight){ toast('A Pi payment is already in progress — finish or cancel it first.'); return {ok:false}; }
   if(!await ensurePiAuth()){ toast('Pi sign-in is required to fund this mission. Nothing was posted.'); return {ok:false}; }
   paymentInFlight=true;
@@ -239,15 +259,15 @@ form.addEventListener('submit',async e=>{
   const m=Object.fromEntries(new FormData(form).entries()); m.reward=Number(m.reward);
   const v=L.validateMission(m);
   if(!v.ok){$('#formMsg').textContent=v.errors.join(' ');return;}
-  m.id='m-'+Date.now(); m.status='open'; m.poster='Demo poster'; m.demo=!window.Pi;
+  m.id='m-'+Date.now(); m.status='open'; m.poster='Demo poster'; m.demo=!inPiBrowser;
   const funding=await fundMission(m);
   if(!funding.ok){$('#formMsg').textContent='Funding not completed — mission not posted.';return;}
   m.funding=funding;
-  if(user) m.poster='@'+user.username; m.demo=!window.Pi;
+  if(user) m.poster='@'+user.username; m.demo=!inPiBrowser;
   missions.unshift(m); save(); refreshFilters(); render(); form.reset(); fundingNote();
   $('#formMsg').textContent='Mission live on the board 🎉'; toast('Mission posted 🌍');
   document.querySelector('#board').scrollIntoView({behavior:'smooth'});
   }finally{ if(btn){btn.disabled=false;btn.textContent='Create mission & fund with Pi';} }
 });
-if(user)$('#authBtn').textContent='@'+user.username;
-refreshFilters(); render(); fundingNote(); initPi();
+updateAuthUi();
+refreshFilters(); render(); fundingNote(); detectPiBrowser();
