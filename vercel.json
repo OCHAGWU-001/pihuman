@@ -13,6 +13,24 @@
           "value": "strict-origin-when-cross-origin"
         }
       ]
+    },
+    {
+      "source": "/(app\\.js|logic\\.js|pi-signin\\.js|styles\\.css)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=300, stale-while-revalidate=86400"
+        }
+      ]
+    },
+    {
+      "source": "/(index\\.html|privacy\\.html|terms\\.html)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=0, must-revalidate"
+        }
+      ]
     }
   ],
   "rewrites": [
@@ -20,5 +38,19 @@
       "source": "/validation-key.txt",
       "destination": "/api/validation-key"
     }
-  ]
+  ],
+  "functions": {
+    "api/missions.js": {
+      "maxDuration": 60
+    },
+    "api/refunds.js": {
+      "maxDuration": 60
+    },
+    "api/payments/payout.js": {
+      "maxDuration": 60
+    },
+    "api/payments/refund-request.js": {
+      "maxDuration": 60
+    }
+  }
 }

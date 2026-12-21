@@ -11,7 +11,7 @@ Built by **Isaac Ochagwu Ijachi** for the Pi Next Hackathon (deadline 5 Jan 2027
 ## What it does
 Anyone, a business or an AI builder posts a small real-world mission anywhere — verify a shop is open, photograph shelf prices, translate to a local language, test an app, check local market prices. A verified Pioneer near that place claims it, submits proof-of-presence (photo/text/voice + time + place), the poster approves, and the Pioneer is paid in Pi.
 
-**Differentiators:** verified-human missions · proof-of-presence · reputation both sides · local-language missions · anti-scam safeguards (never ask passphrase/OTP) · real-human checks AI cannot do · escrow-style funding before work · Pi in the core loop twice (fund + payout).
+**Differentiators:** verified-human missions · proof-of-presence · reputation both sides · local-language missions · anti-scam safeguards (never ask passphrase/OTP) · real-human checks AI cannot do · funding verified before work (not Pi-held escrow) · Pi in the core loop twice (fund + payout).
 
 ## Run locally (demo mode)
 ```bash
@@ -30,7 +30,7 @@ Outside Pi Browser the app runs in clearly-labelled **demo mode**: seed missions
 Docs: Payments https://developers.minepi.com/docs/accept-payment/Payments · Platform API https://developers.minepi.com/docs/api-reference/PlatformAPI · Build an App https://developers.minepi.com/docs/build-first-app/BuildAnApp · Mainnet listing https://developers.minepi.com/docs/build-first-app/MainnetListing · Production https://developers.minepi.com/docs/build-first-app/Production · Trademark https://minepi.com/blog/pi-trademark-usage/
 
 ## Architecture
-Vanilla HTML/CSS/JS (low-end Android + slow-network friendly, no framework, system fonts) + Vercel serverless functions in `api/` + `logic.js` shared/tested core (filters, validation, anti-scam terms, fee, reputation, status transitions). State is localStorage by default, with an optional Upstash Redis store (below) for cross-device missions, claimant capture and the durable refund/payout queue; roadmap: object storage for proof media, moderation queue, notifications via Pi in-app notifications scope.
+Vanilla HTML/CSS/JS (low-end Android + slow-network friendly, no framework, system fonts) + Vercel serverless functions in `api/` + `logic.js` shared/tested core (filters, validation, anti-scam terms, fee, reputation, status transitions). State is localStorage by default, with an Upstash Redis store (configured, shared free DB) (below) for cross-device missions, claimant capture and the durable refund/payout queue; roadmap: object storage for proof media, moderation queue, notifications via Pi in-app notifications scope.
 
 ## Deploy (free, no card)
 1. **Vercel Hobby** (recommended): import repo, set env `PI_API_KEY`, `ADMIN_SECRET`, deploy. Domain must NOT start with “pi”.
@@ -64,21 +64,14 @@ Optional push alerts: set env `ADMIN_ALERT_WEBHOOK_URL` (Production and Preview 
 
 Live status snapshot: `GET https://humanmissions.vercel.app/api/admin/status` (Mainnet) or `GET https://humanmissions-sandbox.vercel.app/api/admin/status` (Testnet), header `x-admin-secret: <ADMIN_SECRET value>` (value stays in Vercel env / Isaac's hands, never in chat or repo). Returns network, outgoing wallet configured/seed-valid/masked address/balance when Horizon answers, incomplete App-to-User payments count/total/ids/amounts/status, and whether the alert webhook is configured. No secrets, uids or full addresses are returned; without the secret it returns 403.
 
-## Cross-device missions, refund/payout queue + optional Upstash store
+## Cross-device missions, refund/payout queue + Upstash store (configured, shared free DB)
 
-With no store configured the app works exactly as before: missions/refunds
+If the store is unreachable the app falls back: missions/refunds
 are device-local (`localStorage`) and refund/payout outcomes are visible
-in Vercel Logs (`PI_ADMIN_ALERT`) + the admin status snapshot. Configuring
-the optional store turns on shared records:
+in Vercel Logs (`PI_ADMIN_ALERT`) + the admin status snapshot. The configured store provides shared records:
 
 - **Store:** Upstash Redis via its REST API (`api/_store.js`), server env
-  only: `UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN` (the Vercel Marketplace aliases `KV_REST_API_URL` + `KV_REST_API_TOKEN` are also accepted). Setup:
-  create a free Upstash Redis database, copy its REST URL + token into
-  Vercel env, redeploy. **Use separate databases per environment** — one
-  database for **Production (Mainnet)** values scoped to Production in
-  Vercel, and a different database for **Preview (Testnet)** scoped to
-  Preview — so Mainnet and Testnet records can never mix (keys are also
-  network-namespaced as a second guard). Never commit the token or expose
+  only: `UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN` (the Vercel Marketplace aliases `KV_REST_API_URL` + `KV_REST_API_TOKEN` are also accepted). Configured 21 Dec 2026: one shared Free database (`pi-apps-shared`, $0/no card) connected to all three projects Production+Preview; app+network-namespaced keys separate apps and Mainnet/Testnet. Shared free limits: 500K commands/month, 250 MB, 10 GB/month. Never commit the token or expose
   it to the client. If Redis is unreachable/times out (3s), endpoints
   answer `stored:false` and the client falls back to local records; a
   store outage never blocks or fakes a payment.

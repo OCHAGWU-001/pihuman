@@ -15,16 +15,24 @@
 // store, stored:false and the logs-only flow is unchanged.
 function makeRefundHandler(config, depsOverride) {
   const { emitAdminAlert } = require('./_admin');
+  const { rateLimit, bodyTooLarge, isPlainBody, safeError } = require('./_ratelimit');
   return async (req, res) => {
     const { pi, json } = (depsOverride && depsOverride.piJson) || require('./_pi');
     if (req.method !== 'POST') return json(res, 405, { error: 'POST only' });
-    const token = (req.headers.authorization || '').replace('Bearer ', '');
-    if (!token) return json(res, 401, { error: 'Missing Pi access token' });
-    const { itemId, paymentId, amount } = req.body || {};
-    if (!paymentId) return json(res, 400, { error: 'paymentId required' });
+    if (!rateLimit(req, res, json, 'refund-post', 20, depsOverride)) return;
+    if (bodyTooLarge(req)) return json(res, 413, { error: 'Request body too large' });
+    const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+    if (!token || token.length > 4096) return json(res, 401, { error: 'Missing Pi access token' });
+    if (!isPlainBody(req.body || {})) return json(res, 400, { error: 'JSON object body required' });
+    const { amount } = req.body || {};
+    const paymentId = String((req.body || {}).paymentId || '').trim();
+    const itemId = String((req.body || {}).itemId || '').slice(0, 128);
+    // paymentId goes into the Pi API path: strict shape + encoding, so a
+    // crafted id can never traverse to another Pi endpoint with our key.
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(paymentId)) return json(res, 400, { error: 'valid paymentId required' });
     try {
       const me = await pi('/me', { method: 'GET', token });
-      const payment = await pi(`/payments/${paymentId}`, { method: 'GET' });
+      const payment = await pi(`/payments/${encodeURIComponent(paymentId)}`, { method: 'GET' });
       if (payment.direction !== 'user_to_app') return json(res, 400, { error: 'Not a user-to-app payment' });
       if (payment.user_uid !== me.uid) return json(res, 403, { error: 'Payment belongs to a different user' });
       if (!payment.metadata || payment.metadata.kind !== config.fundingKind)
@@ -46,13 +54,32 @@ function makeRefundHandler(config, depsOverride) {
         app: config.app, amount: refundAmount, paymentId,
         network: payment.network || null, kind: config.payoutKind,
       }, extra || {}), alertDeps).catch(() => {});
-      await alert('refund_requested', { code: 'verified_original_payment' });
-      const idempotencyKey = ('refund-' + String(paymentId)).replace(/[^A-Za-z0-9:_-]/g, '-').slice(0, 64);
       const queue = require('./_queue');
       const qd = { store: depsOverride && depsOverride.store,
         env: (depsOverride && depsOverride.env) ||
           (depsOverride && depsOverride.payoutDeps && depsOverride.payoutDeps.env) || process.env,
         fetch: depsOverride && depsOverride.fetch, now: depsOverride && depsOverride.now };
+      // Refund-vs-claim guard: if this item exists server-side and is
+      // claimed/submitted/paid, refunding the poster as well would pay
+      // the funding out twice (poster refund + claimant reward).
+      const store = queue.storeOf(qd);
+      if (store.configured && itemId) {
+        const item = await store.getJSON('mission', itemId);
+        if (item.value && ['claimed', 'submitted', 'approved_pending_payout', 'paid'].includes(item.value.status)) {
+          return json(res, 409, { error: 'This mission is claimed or paid; its funding cannot be refunded', code: 'refund_not_allowed_mission_active' });
+        }
+      }
+      const held = await queue.acquirePayoutLock(qd);
+      if (!held.acquired) {
+        return json(res, 202, { ok: true, verifiedPayment: true, stored: false,
+          refundSent: false, refundStatus: 'requested_pending_operator_payout',
+          paymentId, amount: refundAmount, network: payment.network || null,
+          code: held.code,
+          note: 'Automatic refund approved but another payout is in progress. Tap "Approve automatic refund" again in a moment; retrying can never double-pay.' });
+      }
+      try {
+      await alert('refund_requested', { code: 'verified_original_payment' });
+      const idempotencyKey = ('refund-' + String(paymentId)).replace(/[^A-Za-z0-9:_-]/g, '-').slice(0, 64);
       const enq = await queue.enqueue(qd, { idempotencyKey, type: 'refund',
         amount: refundAmount, itemId: String(itemId || paymentId), paymentId,
         uid: String(me.uid), kind: `${config.payoutKind}_refund`,
@@ -101,7 +128,8 @@ function makeRefundHandler(config, depsOverride) {
           network: payment.network || null, code: e.code || 'automatic_refund_blocked',
           note: `Automatic refund approved but not sent yet: ${e.message} Tap "Approve automatic refund" to retry once the outgoing wallet is ready; retrying can never double-pay.` });
       }
-    } catch (e) { return json(res, e.status || 500, { error: e.message }); }
+      } finally { await queue.releasePayoutLock(held); }
+    } catch (e) { const se = safeError(e); return json(res, se.status, { error: se.error }); }
   };
 }
 module.exports = { makeRefundHandler };

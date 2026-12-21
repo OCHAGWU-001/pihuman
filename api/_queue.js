@@ -60,8 +60,11 @@ async function enqueue(deps, input) {
   };
   const put = await store.setJSONIfAbsent(QUEUE_KIND, id, fresh);
   if (!put.ok) return { stored: false, code: put.code, record: null, created: false };
-  await store.addToIndex(QUEUE_INDEX, id);
-  if (fresh.uid) await store.addToIndex(`queue-by-user-${uidIndexId(fresh.uid)}`, id);
+  // Index writes pipelined (heals a creator that crashed between SET NX
+  // and indexing, so retries re-assert them).
+  const indexCmds = [['SADD', store.indexKey(QUEUE_INDEX), id]];
+  if (fresh.uid) indexCmds.push(['SADD', store.indexKey(`queue-by-user-${uidIndexId(fresh.uid)}`), id]);
+  await store.pipelineRaw(indexCmds);
   if (put.created) return { stored: true, code: null, record: fresh, created: true };
   const got = await store.getJSON(QUEUE_KIND, id);
   const existing = got.value;
@@ -74,28 +77,81 @@ async function enqueue(deps, input) {
   return { stored: true, code: null, record: existing, created: false };
 }
 
+const PATCH_SCRIPT = `-- hm-queue-patch-v1
+local cur = redis.call('GET', KEYS[1])
+if not cur then return false end
+local rec = cjson.decode(cur)
+local patch = cjson.decode(ARGV[1])
+if rec.status == 'sent' and patch.status and patch.status ~= 'sent' then return cur end
+for k, v in pairs(patch) do rec[k] = v end
+rec.updatedAt = ARGV[2]
+local out = cjson.encode(rec)
+redis.call('SET', KEYS[1], out)
+return out`;
+const ATTEMPT_SCRIPT = `-- hm-queue-attempt-v1
+local cur = redis.call('GET', KEYS[1])
+if not cur then return false end
+local rec = cjson.decode(cur)
+if rec.status == 'sent' then return cur end
+rec.attempts = (tonumber(rec.attempts) or 0) + 1
+rec.status = 'pending'
+rec.code = cjson.null
+rec.lastAttemptAt = ARGV[1]
+rec.updatedAt = ARGV[1]
+local out = cjson.encode(rec)
+redis.call('SET', KEYS[1], out)
+return out`;
+
+function parseRecord(raw) {
+  if (!raw) return null;
+  if (typeof raw === 'object') return raw;
+  try { return JSON.parse(String(raw)); } catch (e) { return null; }
+}
 async function updateRecord(deps, id, patch) {
   const store = storeOf(deps);
   if (!store.configured) return { stored: false, code: 'store_not_configured', record: null };
-  const got = await store.getJSON(QUEUE_KIND, cleanId(id));
-  if (!got.ok || !got.value) return { stored: false, code: got.code || 'queue_record_missing', record: null };
-  const next = Object.assign({}, got.value, patch, { updatedAt: nowIso(deps) });
-  const put = await store.setJSON(QUEUE_KIND, cleanId(id), next);
-  return { stored: put.stored, code: put.code, record: put.stored ? next : got.value };
+  const r = await store.evalRaw(PATCH_SCRIPT, [store.key(QUEUE_KIND, cleanId(id))],
+    [JSON.stringify(patch), nowIso(deps)]);
+  if (!r.ok) return { stored: false, code: r.code, record: null };
+  const record = parseRecord(r.result);
+  if (!record) return { stored: false, code: 'queue_record_missing', record: null };
+  return { stored: true, code: null, record };
 }
 
-// One payout attempt is about to run: attempts+1, status back to pending.
+// One payout attempt is about to run: attempts+1, status back to pending
+// (single atomic EVAL; a sent record is returned untouched).
 async function recordAttempt(deps, id) {
   const store = storeOf(deps);
   if (!store.configured) return { stored: false, code: 'store_not_configured', record: null };
-  const got = await store.getJSON(QUEUE_KIND, cleanId(id));
-  if (!got.ok || !got.value) return { stored: false, code: got.code || 'queue_record_missing', record: null };
-  if (got.value.status === 'sent') return { stored: true, code: null, record: got.value };
-  return updateRecord(deps, id, {
-    status: 'pending', code: null,
-    attempts: (Number(got.value.attempts) || 0) + 1,
-    lastAttemptAt: nowIso(deps),
-  });
+  const r = await store.evalRaw(ATTEMPT_SCRIPT, [store.key(QUEUE_KIND, cleanId(id))], [nowIso(deps)]);
+  if (!r.ok) return { stored: false, code: r.code, record: null };
+  const record = parseRecord(r.result);
+  if (!record) return { stored: false, code: 'queue_record_missing', record: null };
+  return { stored: true, code: null, record };
+}
+
+// Distributed payout lock (traffic audit): the in-process serializer in
+// _a2u only covers one serverless instance, so two instances could both
+// pass the incomplete-payments check and create two A2U payments for the
+// same idempotencyKey. When the store is configured, callers hold this
+// Redis lock across enqueue -> attempt -> execute -> mark. Fail-fast
+// (no polling commands burned): a contender gets payout_in_progress and
+// retries the same idempotent flow. Store configured but unreachable =
+// fail closed (payout_lock_unavailable) rather than pay unguarded.
+// No store = previous per-instance behaviour, lock is a no-op.
+// TTL 120s covers the worst-case payout chain (Pi 10s x4 + Horizon 9s x3
+// + fee 3s); a crashed holder blocks payouts for at most that long.
+const PAYOUT_LOCK_TTL_MS = 120000;
+async function acquirePayoutLock(deps) {
+  const store = storeOf(deps);
+  if (!store.configured) return { acquired: true, configured: false, code: null, lock: null };
+  const r = await store.acquireLock('payout', PAYOUT_LOCK_TTL_MS);
+  if (!r.ok) return { acquired: false, configured: true, code: 'payout_lock_unavailable', lock: null };
+  if (!r.acquired) return { acquired: false, configured: true, code: 'payout_in_progress', lock: null };
+  return { acquired: true, configured: true, code: null, lock: { store, token: r.token } };
+}
+async function releasePayoutLock(held) {
+  if (held && held.lock) await held.lock.store.releaseLock('payout', held.lock.token).catch(() => {});
 }
 async function markSent(deps, id, extra) {
   const e = extra || {};
@@ -118,7 +174,7 @@ async function queueCounts(deps) {
   if (!store.configured) {
     return { configured: false, counts: null, code: 'store_not_configured' };
   }
-  const list = await store.listJSON(QUEUE_KIND, QUEUE_INDEX, 500);
+  const list = await store.listJSON(QUEUE_KIND, QUEUE_INDEX, 200);
   if (!list.ok) return { configured: true, counts: null, code: list.code };
   const counts = { total: 0, pending: 0, blocked: 0, sent: 0, refunds: 0, payouts: 0 };
   for (const r of list.values) {
@@ -126,7 +182,7 @@ async function queueCounts(deps) {
     if (counts[r.status] !== undefined) counts[r.status] += 1;
     if (r.type === 'refund') counts.refunds += 1; else counts.payouts += 1;
   }
-  return { configured: true, counts, code: null };
+  return { configured: true, counts, code: null, truncated: (list.total || 0) > 200 };
 }
 
 // A signed-in Pioneer's own queue records (refunds cross-device list).
@@ -134,7 +190,7 @@ async function queueCounts(deps) {
 async function queueForUser(deps, uid, type) {
   const store = storeOf(deps);
   if (!store.configured) return { stored: false, code: 'store_not_configured', records: [] };
-  const list = await store.listJSON(QUEUE_KIND, `queue-by-user-${uidIndexId(uid)}`, 200);
+  const list = await store.listJSON(QUEUE_KIND, `queue-by-user-${uidIndexId(uid)}`, 50);
   if (!list.ok) return { stored: false, code: list.code, records: [] };
   const records = list.values
     .filter(r => String(r.uid) === String(uid) && (!type || r.type === type))
@@ -145,5 +201,6 @@ async function queueForUser(deps, uid, type) {
 
 module.exports = {
   enqueue, recordAttempt, markSent, markBlocked, queueCounts, queueForUser,
+  acquirePayoutLock, releasePayoutLock, PAYOUT_LOCK_TTL_MS,
   publicQueueRecord, storeOf, QUEUE_INDEX, QUEUE_KIND,
 };

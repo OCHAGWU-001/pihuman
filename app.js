@@ -13,7 +13,7 @@ const seed = [
 let missions = JSON.parse(localStorage.getItem('hm_missions')||'null') || seed;
 let refundRequests = JSON.parse(localStorage.getItem('hm_refund_requests')||'[]');
 if(!Array.isArray(refundRequests)) refundRequests=[];
-const saveRefunds=()=>localStorage.setItem('hm_refund_requests',JSON.stringify(refundRequests));
+const saveRefunds=()=>{try{localStorage.setItem('hm_refund_requests',JSON.stringify(refundRequests));}catch(e){}};
 const REFUND_LABELS={requested_pending_operator_payout:'Refund approved — automatic payout pending outgoing wallet. Not sent yet.',refund_sent_automatic:'Refund sent automatically ✓',requested_payment_unverified:'Refund requested — operator must verify the original payment first. Not sent yet.',no_refund_demo:'Demo — no real Pi paid, no refund needed.'};
 
 // Refund requests must never hang the UI (Isaac, 21 Dec 2026: the
@@ -67,13 +67,13 @@ const sandbox=L.isSandboxHost(location.hostname,location.search);
 let inPiBrowser=L.detectPiBrowserContext({hostname:location.hostname,referrer:document.referrer,ancestorOrigins:Array.from(location.ancestorOrigins||[]),userAgent:navigator.userAgent});
 let authVerified=false;
 let accessToken = null;
-const save=()=>localStorage.setItem('hm_missions',JSON.stringify(missions));
+const save=()=>{try{localStorage.setItem('hm_missions',JSON.stringify(missions));}catch(e){}};
 // Cross-device records (optional server store): merge server missions /
 // own refunds into the local lists. Any failure or store-not-configured
 // answer keeps the device-local board exactly as before.
 async function serverFetch(path,opts){
   const ctrl=(typeof AbortController!=='undefined')?new AbortController():null;
-  const timer=ctrl?setTimeout(()=>ctrl.abort(),10000):null;
+  const timer=ctrl?setTimeout(()=>ctrl.abort(),(opts&&opts.timeoutMs)||10000):null;
   try{
     const res=await fetch(path,Object.assign({},opts||{},{signal:ctrl?ctrl.signal:undefined,
       headers:Object.assign({'Content-Type':'application/json'},(opts&&opts.headers)||{},
@@ -100,7 +100,9 @@ async function mergeServerRefunds(){
   }
 }
 async function serverMissionAction(action,payload){
-  const r=await serverFetch('/api/missions',{method:'POST',body:JSON.stringify(Object.assign({action},payload||{}))});
+  // Approve runs the full A2U payout chain server-side (Pi + Horizon);
+  // 10s aborted it client-side while the server kept going.
+  const r=await serverFetch('/api/missions',{method:'POST',timeoutMs:action==='approve'?65000:10000,body:JSON.stringify(Object.assign({action},payload||{}))});
   if(r.data&&r.data.mission){
     missions=L.mergeMissions(missions,[r.data.mission]); save(); refreshFilters();
   }

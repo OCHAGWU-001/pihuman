@@ -11,13 +11,17 @@ const L = require('../logic.js');
 
 function fakeUpstash() {
   const kv = new Map(); const sets = new Map(); const calls = [];
+  const zsets = new Map(); const cmds = [];
   function run(cmd) {
+    cmds.push(cmd);
     const [op, key, ...rest] = cmd;
     if (op === 'GET') return kv.has(key) ? kv.get(key) : null;
     if (op === 'SET') {
       if (rest.includes('NX') && kv.has(key)) return null;
       kv.set(key, rest[0]); return 'OK';
     }
+    if (op === 'DEL') { const had = kv.delete(key); return had ? 1 : 0; }
+    if (op === 'EXPIRE') return kv.has(key) ? 1 : 0;
     if (op === 'SADD') {
       if (!sets.has(key)) sets.set(key, new Set());
       const before = sets.get(key).size; sets.get(key).add(rest[0]);
@@ -25,6 +29,44 @@ function fakeUpstash() {
     }
     if (op === 'SREM') { if (sets.has(key)) sets.get(key).delete(rest[0]); return 1; }
     if (op === 'SMEMBERS') return [...(sets.get(key) || [])];
+    if (op === 'ZADD') {
+      if (!zsets.has(key)) zsets.set(key, new Map());
+      const isNew = !zsets.get(key).has(rest[1]);
+      zsets.get(key).set(rest[1], Number(rest[0]));
+      return isNew ? 1 : 0;
+    }
+    if (op === 'ZREM') { if (zsets.has(key)) zsets.get(key).delete(rest[0]); return 1; }
+    if (op === 'ZREVRANGE') {
+      const entries = [...(zsets.get(key) || new Map()).entries()]
+        .sort((a, b) => b[1] - a[1]);
+      const stop = Number(rest[1]);
+      return entries.slice(Number(rest[0]), stop < 0 ? undefined : stop + 1).map(e => e[0]);
+    }
+    if (op === 'EVAL') {
+      const script = key; const numKeys = Number(rest[0]);
+      const ekey = rest[1]; const args = rest.slice(1 + numKeys);
+      if (script.includes('hm-lock-release-v1')) {
+        if (kv.get(ekey) === args[0]) { kv.delete(ekey); return 1; }
+        return 0;
+      }
+      if (script.includes('hm-queue-patch-v1')) {
+        if (!kv.has(ekey)) return null;
+        const rec = JSON.parse(kv.get(ekey)); const patch = JSON.parse(args[0]);
+        if (rec.status === 'sent' && patch.status && patch.status !== 'sent') return kv.get(ekey);
+        Object.assign(rec, patch, { updatedAt: args[1] });
+        kv.set(ekey, JSON.stringify(rec)); return kv.get(ekey);
+      }
+      if (script.includes('hm-queue-attempt-v1')) {
+        if (!kv.has(ekey)) return null;
+        const rec = JSON.parse(kv.get(ekey));
+        if (rec.status === 'sent') return kv.get(ekey);
+        rec.attempts = (Number(rec.attempts) || 0) + 1;
+        rec.status = 'pending'; rec.code = null;
+        rec.lastAttemptAt = args[0]; rec.updatedAt = args[0];
+        kv.set(ekey, JSON.stringify(rec)); return kv.get(ekey);
+      }
+      throw new Error('unknown EVAL script');
+    }
     throw new Error('unknown command ' + op);
   }
   const fetchImpl = async (url, opts) => {
@@ -36,7 +78,7 @@ function fakeUpstash() {
     }
     return { ok: true, status: 200, json: async () => ({ result: run(body) }) };
   };
-  return { kv, sets, calls, fetchImpl };
+  return { kv, sets, zsets, cmds, calls, fetchImpl };
 }
 const env = { UPSTASH_REDIS_REST_URL: 'https://fake-upstash.invalid',
   UPSTASH_REDIS_REST_TOKEN: 'test-token', VERCEL_ENV: 'production' };
