@@ -72,7 +72,7 @@ in Vercel Logs (`PI_ADMIN_ALERT`) + the admin status snapshot. Configuring
 the optional store turns on shared records:
 
 - **Store:** Upstash Redis via its REST API (`api/_store.js`), server env
-  only: `UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN`. Setup:
+  only: `UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN` (the Vercel Marketplace aliases `KV_REST_API_URL` + `KV_REST_API_TOKEN` are also accepted). Setup:
   create a free Upstash Redis database, copy its REST URL + token into
   Vercel env, redeploy. **Use separate databases per environment** — one
   database for **Production (Mainnet)** values scoped to Production in

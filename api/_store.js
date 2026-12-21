@@ -1,6 +1,7 @@
 'use strict';
 // Optional durable store (Isaac, 21 Dec 2026): Upstash Redis over its REST
-// API, configured only by UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN
+// API, configured by UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN
+// (or the Vercel Marketplace aliases KV_REST_API_URL + KV_REST_API_TOKEN)
 // (server env, never client, never committed). Production and Preview must
 // use SEPARATE Upstash databases (Mainnet records must never mix with
 // Testnet); keys are also namespaced by network as a second guard.
@@ -15,10 +16,18 @@ const crypto = require('crypto');
 const STORE_TIMEOUT_MS = 3000;
 const KEY_PREFIX = 'hm:v1';
 
-function storeConfigured(env) {
+// Env names: UPSTASH_REDIS_REST_URL/TOKEN, or the Vercel Marketplace
+// aliases KV_REST_API_URL/KV_REST_API_TOKEN (injected by the Upstash
+// integration). UPSTASH_* wins when both are set; a mixed pair also works.
+function storeEnv(env) {
   const e = env || {};
-  const url = String(e.UPSTASH_REDIS_REST_URL || '').trim();
-  const token = String(e.UPSTASH_REDIS_REST_TOKEN || '').trim();
+  return {
+    url: String(e.UPSTASH_REDIS_REST_URL || e.KV_REST_API_URL || '').trim(),
+    token: String(e.UPSTASH_REDIS_REST_TOKEN || e.KV_REST_API_TOKEN || '').trim(),
+  };
+}
+function storeConfigured(env) {
+  const { url, token } = storeEnv(env);
   if (!url || !token) return false;
   try {
     const parsed = new URL(url);
@@ -45,8 +54,9 @@ function createStore(deps) {
   const fetchImpl = d.fetch || global.fetch;
   const timeoutMs = d.timeoutMs || STORE_TIMEOUT_MS;
   const configured = storeConfigured(env) && typeof fetchImpl === 'function';
-  const base = String(env.UPSTASH_REDIS_REST_URL || '').trim().replace(/\/+$/, '');
-  const token = String(env.UPSTASH_REDIS_REST_TOKEN || '').trim();
+  const resolved = storeEnv(env);
+  const base = resolved.url.replace(/\/+$/, '');
+  const token = resolved.token;
   const ns = `${KEY_PREFIX}:${networkNamespace(env)}`;
   const key = (kind, id) => `${ns}:${kind}:${cleanId(id)}`;
   const indexKey = (name) => `${ns}:index:${cleanId(name)}`;
@@ -149,4 +159,4 @@ function createStore(deps) {
   };
 }
 
-module.exports = { createStore, storeConfigured, networkNamespace, uidIndexId, cleanId, STORE_TIMEOUT_MS };
+module.exports = { createStore, storeConfigured, storeEnv, networkNamespace, uidIndexId, cleanId, STORE_TIMEOUT_MS };

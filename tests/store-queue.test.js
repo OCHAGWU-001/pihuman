@@ -139,9 +139,13 @@ test('docs + env example name Upstash vars and separate Prod/Preview databases',
   const envExample = fs.readFileSync(path.join(root, '.env.example'), 'utf8');
   assert.match(envExample, /UPSTASH_REDIS_REST_URL/);
   assert.match(envExample, /UPSTASH_REDIS_REST_TOKEN/);
+  assert.match(envExample, /KV_REST_API_URL/);
+  assert.match(envExample, /KV_REST_API_TOKEN/);
   for (const f of ['README.md', 'SUBMISSION.md']) {
     const s = fs.readFileSync(path.join(root, f), 'utf8');
     assert.match(s, /UPSTASH_REDIS_REST_URL/);
+    assert.match(s, /KV_REST_API_URL/);
+    assert.match(s, /KV_REST_API_TOKEN/);
     assert.match(s, /separate/i);
     assert.match(s, /Preview/);
     assert.match(s, /\/api\/missions/);
@@ -150,4 +154,24 @@ test('docs + env example name Upstash vars and separate Prod/Preview databases',
   assert.match(app, /mergeServerMissions/);
   assert.match(app, /mergeServerRefunds/);
   assert.doesNotMatch(app, /fetch\('\/api\/payments\/payout'/);
+});
+
+test('store accepts KV_REST_API_* aliases (Vercel Marketplace), UPSTASH_* wins, mixed pair works', async () => {
+  const kvEnv = { KV_REST_API_URL: 'https://fake-kv.invalid', KV_REST_API_TOKEN: 'test-token' };
+  assert.equal(storeConfigured(kvEnv), true);
+  assert.equal(storeConfigured({ KV_REST_API_URL: 'https://fake-kv.invalid' }), false);
+  assert.equal(storeConfigured({ KV_REST_API_URL: 'http://fake-kv.invalid', KV_REST_API_TOKEN: 't' }), false);
+  assert.equal(storeConfigured({ UPSTASH_REDIS_REST_URL: 'https://x.invalid', KV_REST_API_TOKEN: 't' }), true);
+  assert.equal(storeConfigured({ KV_REST_API_URL: 'https://x.invalid', UPSTASH_REDIS_REST_TOKEN: 't' }), true);
+  const fake = fakeUpstash();
+  const store = createStore({ env: kvEnv, fetch: fake.fetchImpl });
+  assert.equal(store.configured, true);
+  assert.equal((await store.setJSON('mission', 'm-kv', { id: 'm-kv' })).stored, true);
+  assert.ok(fake.calls.length > 0);
+  assert.ok(fake.calls.every(c => String(c.url).startsWith('https://fake-kv.invalid')));
+  // UPSTASH_* takes precedence over KV_* when both are set.
+  const fake2 = fakeUpstash();
+  const both = createStore({ env: { ...env, ...kvEnv }, fetch: fake2.fetchImpl });
+  await both.setJSON('mission', 'm-both', { id: 'm-both' });
+  assert.ok(fake2.calls.every(c => String(c.url).startsWith('https://fake-upstash.invalid')));
 });
