@@ -14,7 +14,20 @@ let missions = JSON.parse(localStorage.getItem('hm_missions')||'null') || seed;
 let refundRequests = JSON.parse(localStorage.getItem('hm_refund_requests')||'[]');
 if(!Array.isArray(refundRequests)) refundRequests=[];
 const saveRefunds=()=>{try{localStorage.setItem('hm_refund_requests',JSON.stringify(refundRequests));}catch(e){}};
-const REFUND_LABELS={requested_pending_operator_payout:'Refund approved — automatic payout pending outgoing wallet. Not sent yet.',refund_sent_automatic:'Refund sent automatically ✓',requested_payment_unverified:'Refund requested — operator must verify the original payment first. Not sent yet.',no_refund_demo:'Demo — no real Pi paid, no refund needed.'};
+const REFUND_LABELS={requested_pending_operator_payout:'Refund approved — automatic payout pending outgoing wallet. Not sent yet.',refund_sent_automatic:'Refund sent automatically ✓',refund_sent_manual:'Refund paid manually ✓',requested_payment_unverified:'Refund requested — operator must verify the original payment first. Not sent yet.',no_refund_demo:'Demo — no real Pi paid, no refund needed.'};
+// Voluntary PUBLIC payout address (manual-pay fallback): optional field
+// shown to the completer at claim/proof and to a refund recipient on
+// retry. Sent only to the server with the Pi token, tied to the signed-in
+// uid there, never shown publicly and never saved in localStorage.
+// Public address only (starts with G) — NEVER a seed/passphrase.
+const payoutAddressFieldHtml=(id,keepNote)=>`<label><strong>Public Pi payout address (optional)</strong><input id="${id}" type="text" autocomplete="off" spellcheck="false" maxlength="56" placeholder="G... (public address only)"><span class="muted">Voluntary: helps the operator pay you manually from the app receiving wallet if automatic payout is blocked. Public address only — NEVER enter your seed phrase/passphrase or secret seed.${keepNote?' Leave blank to keep the address already saved.':''}</span></label>`;
+function readPayoutAddress(id){
+  const el=document.querySelector('#'+id);
+  const value=el?el.value:''; // no trim: whitespace tricks are rejected
+  if(!value) return {address:null};
+  const v=L.validatePublicPiAddress(value);
+  return v.ok?{address:v.address}:{error:'That is not a valid public Pi address (starts with G, 56 characters). Never enter a seed phrase or secret seed.'};
+}
 
 // Refund requests must never hang the UI (Isaac, 21 Dec 2026: the
 // "Approving…" button stuck forever). Every refund fetch and the Pi
@@ -42,17 +55,28 @@ async function ensurePiAuthWithTimeout(){
 document.addEventListener('click',async e=>{
   const b=e.target.closest&&e.target.closest('[data-approve-refund]'); if(!b) return;
   const r=refundRequests.find(x=>x.id===b.dataset.approveRefund); if(!r||!r.paymentId) return;
+  // Optional voluntary public address typed beside this refund: sent to
+  // the server only, never saved into refundRequests/localStorage.
+  const addrInput=b.parentElement&&b.parentElement.querySelector('[data-refund-address]');
+  const addrValue=addrInput?addrInput.value:'';
+  let payoutAddress=null;
+  if(addrValue){
+    const v=L.validatePublicPiAddress(addrValue);
+    if(!v.ok) return refundNotice('That is not a valid public Pi address (starts with G, 56 characters). Never enter a seed phrase or secret seed.');
+    payoutAddress=v.address;
+  }
   b.disabled=true; b.textContent='Approving…';
   try{
     if(!await ensurePiAuthWithTimeout()){ refundNotice('Pi sign-in is required — refund still pending, not sent yet.'); return; }
-    const res=await refundFetch({itemId:r.itemId,paymentId:r.paymentId,amount:r.amount});
+    const res=await refundFetch({itemId:r.itemId,paymentId:r.paymentId,amount:r.amount,...(payoutAddress?{payoutAddress}:{})});
     const data=await res.json().catch(()=>({}));
     if(data.refundStatus) r.status=data.refundStatus;
     if(data.txid) r.txid=data.txid;
+    if(data.payoutAddressMasked) r.payoutAddressMasked=data.payoutAddressMasked;
     saveRefunds(); renderProfile();
-    refundNotice(data.refundSent?'Refund sent automatically ✓':(REFUND_LABELS[r.status]||data.note||'Refund still pending — not sent yet. Tap Approve automatic refund to retry safely; it cannot double-pay.'));
+    refundNotice(data.refundSent?(data.paidManual||r.status==='refund_sent_manual'?'Refund paid manually ✓':'Refund sent automatically ✓'):(REFUND_LABELS[r.status]||data.note||'Refund still pending — not sent yet. Tap Approve automatic refund to retry safely; it cannot double-pay.'));
   }catch(err){
-    if(r.status!=='refund_sent_automatic') r.status='requested_pending_operator_payout';
+    if(!['refund_sent_automatic','refund_sent_manual'].includes(r.status)) r.status='requested_pending_operator_payout';
     saveRefunds();
     refundNotice(err&&(err.name==='AbortError'||err.name==='TimeoutError')
       ?'Refund check timed out — still pending, not sent yet. Tap Approve automatic refund to retry safely; it cannot double-pay.'
@@ -159,7 +183,7 @@ async function deleteMission(id){
 function renderProfile(){
  const done=missions.filter(m=>m.status==='paid').length;
  const r=L.reputation(done, done?done*5:0, done);
- const refundsHtml=refundRequests.length?`<h3>My refund requests</h3>`+refundRequests.map(r=>`<p class="muted">“${esc(r.title)}” · ${r.amount} Pi · ${esc(REFUND_LABELS[r.status]||r.status)}${r.status==='requested_pending_operator_payout'&&r.paymentId?` <button class="btn small" data-approve-refund="${esc(r.id)}">Approve automatic refund</button>`:''}</p>`).join(''):'';
+ const refundsHtml=refundRequests.length?`<h3>My refund requests</h3>`+refundRequests.map(r=>`<p class="muted">“${esc(r.title)}” · ${r.amount} Pi · ${esc(REFUND_LABELS[r.status]||r.status)}${r.payoutAddressMasked?` · payout address ${esc(r.payoutAddressMasked)}`:''}${r.status==='requested_pending_operator_payout'&&r.paymentId?` <label>Public Pi payout address (optional, G... only — never a seed) <input type="text" data-refund-address autocomplete="off" spellcheck="false" maxlength="56" placeholder="G..."></label> <button class="btn small" data-approve-refund="${esc(r.id)}">Approve automatic refund</button>`:''}</p>`).join(''):'';
  $('#profileBox').innerHTML=(user?`<p><strong>@${esc(user.username)}</strong>${authVerified?'':' · saved username — not signed in yet'} · ${r.level}</p><p class="muted">Reputation score ${r.score}/100 · ${done} paid missions · Proof-of-presence + honest ratings build trust.</p>`
  :`<p class="muted">Sign in with Pi inside Pi Browser to build reputation. Demo mode: explore freely — we will NEVER ask your passphrase, OTP or password.</p>`)+refundsHtml;
 }
@@ -172,34 +196,47 @@ function openMission(id){
  ${m.proof?`<p class="proof">Proof submitted: ${esc(m.proof)}</p>`:''}
  <div id="detailActions"></div>`;
  const a=$('#detailActions');
- if(m.status==='open') a.innerHTML=`<button class="btn primary wide" id="claimBtn">Claim this mission</button>`;
- else if(m.status==='claimed') a.innerHTML=`<label><strong>Submit proof</strong><textarea id="proofText" rows="3" placeholder="Describe proof: photo taken at place + time, prices seen, translation…"></textarea></label><input type="file" id="proofFile" accept="image/*,audio/*"><button class="btn primary wide" id="proofBtn">Submit proof</button>`;
- else if(m.status==='submitted'||m.status==='approved_pending_payout') a.innerHTML=`<button class="btn primary wide" id="approveBtn">${m.status==='approved_pending_payout'?'Retry payout':'Approve proof & release Pi'}</button><p class="muted">${m.status==='approved_pending_payout'?'Proof approved — payout queued but not sent yet (outgoing wallet pending). Retrying can never double-pay.':'Poster approval triggers the automatic App-to-User Pi payout to the Pioneer who claimed this mission.'}</p>`;
+ const isClaimant=Boolean(m.server&&user&&m.claimantUsername&&user.username===m.claimantUsername);
+ if(m.status==='open') a.innerHTML=`${m.server?payoutAddressFieldHtml('payoutAddressInput',false):''}<button class="btn primary wide" id="claimBtn">Claim this mission</button>`;
+ else if(m.status==='claimed') a.innerHTML=`<label><strong>Submit proof</strong><textarea id="proofText" rows="3" placeholder="Describe proof: photo taken at place + time, prices seen, translation…"></textarea></label><input type="file" id="proofFile" accept="image/*,audio/*">${m.server?payoutAddressFieldHtml('payoutAddressInput',true):''}<button class="btn primary wide" id="proofBtn">Submit proof</button>`;
+ else if(m.status==='submitted'||m.status==='approved_pending_payout') a.innerHTML=`<button class="btn primary wide" id="approveBtn">${m.status==='approved_pending_payout'?'Retry payout':'Approve proof & release Pi'}</button><p class="muted">${m.status==='approved_pending_payout'?'Proof approved — payout queued but not sent yet (outgoing wallet pending). Retrying can never double-pay.':'Poster approval triggers the automatic App-to-User Pi payout to the Pioneer who claimed this mission.'}</p>${isClaimant?`${payoutAddressFieldHtml('payoutAddressInput',true)}<button class="btn wide" id="payoutAddressBtn">Save payout address</button>`:''}`;
+ else if(m.status==='paid') a.innerHTML=`<p class="proof">${m.payoutStatus==='manual_sent'?'Paid manually ✓':'Paid ✓'}</p>`;
  else a.innerHTML=`<p class="proof">Status: ${esc(m.status)}</p>`;
  if(L.canDeleteLocalMission(m,user?.username)){const del=document.createElement('button');del.className='btn ghost wide';del.textContent='Delete my local mission';del.onclick=()=>deleteMission(id);a.appendChild(del);}
  const claim=$('#claimBtn'); if(claim)claim.onclick=async()=>{
    if(m.server){
+     const addr=readPayoutAddress('payoutAddressInput');
+     if(addr.error) return toast(addr.error);
      if(!await ensurePiAuth()) return toast('Pi sign-in is required to claim a funded mission.');
-     const r=await serverMissionAction('claim',{missionId:m.id});
+     const r=await serverMissionAction('claim',{missionId:m.id,...(addr.address?{payoutAddress:addr.address}:{})});
      if(!r.ok) return toast(r.data.error||'Claim failed — mission may already be claimed.');
      render(); openMission(id); return toast('Mission claimed. Go be the verified human 🌍');
    }
    m.status='claimed';save();render();openMission(id);toast('Mission claimed. Go be the verified human 🌍');};
  const proof=$('#proofBtn'); if(proof)proof.onclick=async()=>{const t=$('#proofText').value.trim();const f=$('#proofFile').files[0];if(t.length<10&&!f)return toast('Add proof text or a photo first.');const proofText=t+(f?` [file: ${f.name}]`:'');
    if(m.server){
+     const addr=readPayoutAddress('payoutAddressInput');
+     if(addr.error) return toast(addr.error);
      if(!await ensurePiAuth()) return toast('Pi sign-in is required to submit proof.');
-     const r=await serverMissionAction('proof',{missionId:m.id,proof:proofText});
+     const r=await serverMissionAction('proof',{missionId:m.id,proof:proofText,...(addr.address?{payoutAddress:addr.address}:{})});
      if(!r.ok) return toast(r.data.error||'Proof submission failed.');
      render(); openMission(id); return toast('Proof submitted for approval ✓');
    }
    m.proof=proofText;m.status='submitted';save();render();openMission(id);toast('Proof submitted for approval ✓');};
+ const addrBtn=$('#payoutAddressBtn'); if(addrBtn)addrBtn.onclick=async()=>{
+   const addr=readPayoutAddress('payoutAddressInput');
+   if(addr.error||!addr.address) return toast(addr.error||'Enter your public Pi address (starts with G). Never enter a seed phrase or secret seed.');
+   if(!await ensurePiAuth()) return toast('Pi sign-in is required to save a payout address.');
+   const r=await serverMissionAction('payout-address',{missionId:m.id,payoutAddress:addr.address});
+   if(!r.ok) return toast(r.data.error||'Payout address could not be saved.');
+   return toast(`Payout address saved privately (${r.data.payoutAddressMasked||'masked'}) ✓`);};
  const appr=$('#approveBtn'); if(appr)appr.onclick=async()=>{
    if(m.server){
      if(!await ensurePiAuth()) return toast('Pi sign-in is required to approve proof.');
      appr.disabled=true; appr.textContent='Approving…';
      const r=await serverMissionAction('approve',{missionId:m.id});
      render(); openMission(id);
-     if(r.data.payoutSent) return toast('Approved ✓ Pioneer paid in Pi 🎉');
+     if(r.data.payoutSent) return toast(r.data.paidManual?'Approved ✓ Pioneer already paid manually ✓':'Approved ✓ Pioneer paid in Pi 🎉');
      return toast(r.data.note||r.data.error||'Approved ✓ Payout queued — not sent yet; approving again retries safely and cannot double-pay.');
    }
    m.status=inPiBrowser?'approved_pending_payout':'paid';save();render();openMission(id);toast(inPiBrowser?'Approved ✓ Payout queued — Pi is released automatically once the outgoing wallet is approved/funded.':'Approved. Pioneer paid in Pi 🎉 (demo simulated outside Pi Browser)');};

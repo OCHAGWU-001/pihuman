@@ -69,6 +69,22 @@ async function saveMission(store, mission, deps) {
   ]);
   return { ok: r.ok, code: r.code, stored: r.ok && r.results[0] === 'OK' };
 }
+// Optional voluntary PUBLIC payout address from the completer (claim /
+// proof / payout-address): absent/blank = keep whatever is saved; a
+// supplied value must pass strict G... checksum validation or the whole
+// request is rejected — a seed ('S...') is never stored. Stored only as
+// mission.claimantPayoutAddress (server-only; publicMission is an
+// allowlist and never returns it) and copied into the payout queue
+// record at approval. The claimant sees only their own masked address.
+function optionalPayoutAddress(body) {
+  const raw = body ? body.payoutAddress : undefined;
+  if (raw === undefined || raw === null || raw === '') return { address: null };
+  const v = L.validatePublicPiAddress(raw);
+  if (!v.ok) {
+    return { error: 'payoutAddress must be a valid public Pi address (starts with G). Never enter a seed phrase or secret seed.' };
+  }
+  return { address: v.address };
+}
 function boardCacheHeaders(res) {
   // Public board only: CDN absorbs repeat traffic; origin rebuilds are
   // additionally shielded by the 60s Redis board cache below. Claim /
@@ -225,13 +241,21 @@ function makeMissionsHandler(config, depsOverride) {
       if (!mission || mission.status === 'deleted') return json(res, 404, { error: 'Mission not found on server' });
 
       if (action === 'claim') {
+        const addr = optionalPayoutAddress(body);
+        if (addr.error) return json(res, 400, { error: addr.error, code: 'invalid_payout_address' });
         if (String(mission.ownerUid) === String(me.uid)) {
           return json(res, 400, { error: 'You cannot claim your own mission' });
         }
-        if (mission.status === 'claimed' && String(mission.claimantUid) === String(me.uid)) {
-          return json(res, 200, { ok: true, stored: true, alreadyClaimed: true, mission: publicMission(mission) });
+        const alreadyMine = mission.status === 'claimed' &&
+          String(mission.claimantUid) === String(me.uid);
+        if (alreadyMine && (!addr.address || addr.address === mission.claimantPayoutAddress)) {
+          return json(res, 200, { ok: true, stored: true, alreadyClaimed: true,
+            payoutAddressMasked: L.maskPayoutAddress(mission.claimantPayoutAddress),
+            mission: publicMission(mission) });
         }
-        if (mission.status !== 'open') return json(res, 409, { error: `Mission is ${mission.status}, not open` });
+        // alreadyMine + a new address falls through to the locked section
+        // below, which re-reads fresh state before saving (no stale save).
+        if (mission.status !== 'open' && !alreadyMine) return json(res, 409, { error: `Mission is ${mission.status}, not open` });
         // Per-mission mutex + re-read inside it: two concurrent claims
         // (or claim vs delete) can no longer both pass the open check
         // and overwrite each other last-write-wins.
@@ -245,7 +269,13 @@ function makeMissionsHandler(config, depsOverride) {
             return json(res, 400, { error: 'You cannot claim your own mission' });
           }
           if (fresh.status === 'claimed' && String(fresh.claimantUid) === String(me.uid)) {
-            return json(res, 200, { ok: true, stored: true, alreadyClaimed: true, mission: publicMission(fresh) });
+            if (addr.address && addr.address !== fresh.claimantPayoutAddress) {
+              fresh.claimantPayoutAddress = addr.address;
+              await saveMission(store, fresh, deps);
+            }
+            return json(res, 200, { ok: true, stored: true, alreadyClaimed: true,
+              payoutAddressMasked: L.maskPayoutAddress(fresh.claimantPayoutAddress),
+              mission: publicMission(fresh) });
           }
           if (fresh.status !== 'open') return json(res, 409, { error: `Mission is ${fresh.status}, not open` });
           // Funding already refunded to the poster: claiming would let
@@ -254,20 +284,26 @@ function makeMissionsHandler(config, depsOverride) {
             const refundKey = ('refund-' + String(fresh.funding.paymentId))
               .replace(/[^A-Za-z0-9:_-]/g, '-').slice(0, 64);
             const refund = await store.getJSON(queue.QUEUE_KIND, refundKey);
-            if (refund.value && refund.value.status === 'sent') {
+            if (refund.value && queue.isTerminalStatus(refund.value.status)) {
               return json(res, 409, { error: 'Mission funding was already refunded; it cannot be claimed', code: 'mission_refunded' });
             }
           }
           fresh.status = 'claimed';
           fresh.claimantUid = String(me.uid); // captured server-side from /me
           fresh.claimantUsername = me.username || null;
+          // Voluntary public address tied to the /me uid, server-only.
+          fresh.claimantPayoutAddress = addr.address || null;
           fresh.claimedAt = nowIso(deps);
           await saveMission(store, fresh, deps);
-          return json(res, 200, { ok: true, stored: true, mission: publicMission(fresh) });
+          return json(res, 200, { ok: true, stored: true,
+            payoutAddressMasked: L.maskPayoutAddress(fresh.claimantPayoutAddress),
+            mission: publicMission(fresh) });
         } finally { await store.releaseLock(`mission-${id}`, lock.token).catch(() => {}); }
       }
 
       if (action === 'proof') {
+        const addr = optionalPayoutAddress(body);
+        if (addr.error) return json(res, 400, { error: addr.error, code: 'invalid_payout_address' });
         if (String(mission.claimantUid || '') !== String(me.uid)) {
           return json(res, 403, { error: 'Only the Pioneer who claimed this mission can submit proof' });
         }
@@ -280,9 +316,68 @@ function makeMissionsHandler(config, depsOverride) {
         mission.status = 'submitted';
         mission.claimantUid = String(me.uid); // re-capture from /me
         mission.claimantUsername = me.username || mission.claimantUsername;
+        if (addr.address) mission.claimantPayoutAddress = addr.address;
         mission.submittedAt = nowIso(deps);
         await saveMission(store, mission, deps);
-        return json(res, 200, { ok: true, stored: true, mission: publicMission(mission) });
+        return json(res, 200, { ok: true, stored: true,
+          payoutAddressMasked: L.maskPayoutAddress(mission.claimantPayoutAddress),
+          mission: publicMission(mission) });
+      }
+
+      // Completer adds/updates their voluntary public payout address
+      // after proof (e.g. payout queued/blocked, manual pay pending).
+      // Holds the distributed payout lock so the address cannot change
+      // while an automatic payout or manual mark is in flight; a paid
+      // (sent/manual_sent) record's address is immutable.
+      if (action === 'payout-address') {
+        const addr = optionalPayoutAddress(body);
+        if (addr.error || !addr.address) {
+          return json(res, 400, { error: addr.error ||
+            'payoutAddress must be a valid public Pi address (starts with G). Never enter a seed phrase or secret seed.',
+            code: 'invalid_payout_address' });
+        }
+        if (String(mission.claimantUid || '') !== String(me.uid)) {
+          return json(res, 403, { error: 'Only the Pioneer who claimed this mission can set its payout address' });
+        }
+        if (!['claimed', 'submitted', 'approved_pending_payout'].includes(mission.status)) {
+          return json(res, 409, { error: `Mission is ${mission.status}; payout address can no longer be changed`,
+            code: 'queue_already_paid' });
+        }
+        const qd = queueDeps(deps, store);
+        const held = await queue.acquirePayoutLock(qd);
+        if (!held.acquired) {
+          return json(res, 409, { error: 'A payout is in progress; retry setting the payout address in a moment.',
+            code: held.code });
+        }
+        try {
+          const fresh = (await store.getJSON(MISSION_KIND, id)).value;
+          if (!fresh || fresh.status === 'deleted') return json(res, 404, { error: 'Mission not found on server' });
+          if (String(fresh.claimantUid || '') !== String(me.uid)) {
+            return json(res, 403, { error: 'Only the Pioneer who claimed this mission can set its payout address' });
+          }
+          if (!['claimed', 'submitted', 'approved_pending_payout'].includes(fresh.status)) {
+            return json(res, 409, { error: `Mission is ${fresh.status}; payout address can no longer be changed`,
+              code: 'queue_already_paid' });
+          }
+          const idempotencyKey = ('payout-' + fresh.id).replace(/[^A-Za-z0-9:_-]/g, '-').slice(0, 64);
+          const existing = await store.getJSON(queue.QUEUE_KIND, idempotencyKey);
+          if (existing.value && queue.isTerminalStatus(existing.value.status)) {
+            return json(res, 409, { error: 'This payout is already paid; its address can no longer be changed',
+              code: 'queue_already_paid' });
+          }
+          fresh.claimantPayoutAddress = addr.address;
+          await saveMission(store, fresh, deps);
+          if (existing.value) {
+            const upd = await queue.setPayoutAddress(qd, idempotencyKey, String(me.uid), addr.address);
+            if (!upd.stored && upd.code !== 'queue_record_missing') {
+              return json(res, 409, { error: 'Payout address could not be updated on the queued payout; retry.',
+                code: upd.code });
+            }
+          }
+          return json(res, 200, { ok: true, stored: true,
+            payoutAddressMasked: L.maskPayoutAddress(addr.address),
+            mission: publicMission(fresh) });
+        } finally { await queue.releasePayoutLock(held); }
       }
 
       if (action === 'approve') {
@@ -290,7 +385,9 @@ function makeMissionsHandler(config, depsOverride) {
           return json(res, 403, { error: 'Only the poster can approve proof and release Pi' });
         }
         if (mission.status === 'paid') {
-          return json(res, 200, { ok: true, stored: true, payoutSent: true, alreadyPaid: true, mission: publicMission(mission) });
+          return json(res, 200, { ok: true, stored: true, payoutSent: true, alreadyPaid: true,
+            paidManual: mission.payoutStatus === 'manual_sent',
+            queueStatus: mission.payoutStatus || null, mission: publicMission(mission) });
         }
         if (!['submitted', 'approved_pending_payout'].includes(mission.status)) {
           return json(res, 409, { error: `Mission is ${mission.status}; approval needs submitted proof` });
@@ -316,12 +413,17 @@ function makeMissionsHandler(config, depsOverride) {
           paymentId: mission.funding ? mission.funding.paymentId : null,
           uid: String(mission.claimantUid), kind: 'mission_reward',
           network: store.network,
+          payoutAddress: mission.claimantPayoutAddress || null,
         });
         if (enq.conflict) return json(res, 409, { error: 'Payout idempotency key conflict; refusing to pay twice' });
-        if (enq.record && enq.record.status === 'sent') {
-          mission.status = 'paid'; mission.payoutStatus = 'sent';
+        if (enq.record && queue.isTerminalStatus(enq.record.status)) {
+          // Already paid automatically OR manually: never execute again.
+          // Poster sees paid/manual status only — no txid, no address.
+          mission.status = 'paid'; mission.payoutStatus = enq.record.status;
           await saveMission(store, mission, deps);
-          return json(res, 200, { ok: true, stored: true, payoutSent: true, alreadyPaid: true, mission: publicMission(mission) });
+          return json(res, 200, { ok: true, stored: true, payoutSent: true, alreadyPaid: true,
+            paidManual: enq.record.status === 'manual_sent',
+            queueStatus: enq.record.status, mission: publicMission(mission) });
         }
         await queue.recordAttempt(qd, idempotencyKey);
         const alert = (event, extra) => require('./_admin').emitAdminAlert(event, Object.assign({
@@ -391,7 +493,7 @@ function makeMissionsHandler(config, depsOverride) {
         } finally { await store.releaseLock(`mission-${id}`, lock.token).catch(() => {}); }
       }
 
-      return json(res, 400, { error: 'Unknown action (create, claim, proof, approve, delete)' });
+      return json(res, 400, { error: 'Unknown action (create, claim, proof, payout-address, approve, delete)' });
     } catch (e) { const se = safeError(e); return json(res, se.status, { error: se.error }); }
   };
 }

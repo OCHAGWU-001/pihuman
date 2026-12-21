@@ -25,6 +25,17 @@ function makeRefundHandler(config, depsOverride) {
     if (!token || token.length > 4096) return json(res, 401, { error: 'Missing Pi access token' });
     if (!isPlainBody(req.body || {})) return json(res, 400, { error: 'JSON object body required' });
     const { amount } = req.body || {};
+    // Voluntary PUBLIC payout address for manual-pay fallback: optional,
+    // strict G... checksum validation, tied server-side to the /me uid
+    // below and stored private on the queue record. A seed is rejected.
+    const L = require('../logic');
+    let payoutAddress = null;
+    const rawAddress = (req.body || {}).payoutAddress;
+    if (rawAddress !== undefined && rawAddress !== null && rawAddress !== '') {
+      const v = L.validatePublicPiAddress(rawAddress);
+      if (!v.ok) return json(res, 400, { error: 'payoutAddress must be a valid public Pi address (starts with G). Never enter a seed phrase or secret seed.', code: 'invalid_payout_address' });
+      payoutAddress = v.address;
+    }
     const paymentId = String((req.body || {}).paymentId || '').trim();
     const itemId = String((req.body || {}).itemId || '').slice(0, 128);
     // paymentId goes into the Pi API path: strict shape + encoding, so a
@@ -83,16 +94,23 @@ function makeRefundHandler(config, depsOverride) {
       const enq = await queue.enqueue(qd, { idempotencyKey, type: 'refund',
         amount: refundAmount, itemId: String(itemId || paymentId), paymentId,
         uid: String(me.uid), kind: `${config.payoutKind}_refund`,
+        payoutAddress,
         network: payment.network || null }).catch(() => ({ stored: false, code: 'store_unavailable' }));
       const stored = Boolean(enq.stored);
       if (enq.conflict) return json(res, 409, { error: 'Refund idempotency key conflict; refusing to pay twice' });
-      if (enq.record && enq.record.status === 'sent') {
+      if (enq.record && queue.isTerminalStatus(enq.record.status)) {
+        // Already refunded automatically OR manually: never execute
+        // again. Recipient sees own status/txid + masked address only.
+        const manual = enq.record.status === 'manual_sent';
         return json(res, 200, { ok: true, verifiedPayment: true, stored, refundSent: true,
-          refundStatus: 'refund_sent_automatic', paymentId,
+          refundStatus: manual ? 'refund_sent_manual' : 'refund_sent_automatic', paymentId,
           refundPaymentId: enq.record.payoutPaymentId, txid: enq.record.txid,
           amount: refundAmount, network: enq.record.network || payment.network || null,
-          queueStatus: 'sent', attempts: enq.record.attempts,
-          note: 'Refund already sent automatically; not paid again.' });
+          queueStatus: enq.record.status, paidManual: manual,
+          payoutAddressMasked: L.maskPayoutAddress(enq.record.payoutAddress),
+          attempts: enq.record.attempts,
+          note: manual ? 'Refund already paid manually; not paid again.'
+            : 'Refund already sent automatically; not paid again.' });
       }
       await queue.recordAttempt(qd, idempotencyKey).catch(() => {});
       try {
@@ -112,7 +130,7 @@ function makeRefundHandler(config, depsOverride) {
         await alert('refund_sent', { refundPaymentId: result.paymentId,
           network: result.network || payment.network || null, code: 'refund_sent_automatic' });
         return json(res, 200, { ok: true, verifiedPayment: true, stored, refundSent: true,
-          queueStatus: stored ? 'sent' : null, attempts: marked && marked.record ? marked.record.attempts : null,
+          queueStatus: stored ? 'sent' : null, payoutAddressMasked: L.maskPayoutAddress(payoutAddress || (enq.record && enq.record.payoutAddress)), attempts: marked && marked.record ? marked.record.attempts : null,
           refundStatus: 'refund_sent_automatic', paymentId, refundPaymentId: result.paymentId,
           txid: result.txid, amount: refundAmount, network: result.network || payment.network || null,
           note: 'Refund approved and sent automatically as an App-to-User payout.' });
@@ -123,7 +141,7 @@ function makeRefundHandler(config, depsOverride) {
           network: (e.extra && e.extra.network) || payment.network || null }).catch(() => null);
         await alert('refund_pending', { code: e.code || 'automatic_refund_blocked' });
         return json(res, 202, { ok: true, verifiedPayment: true, stored, refundSent: false,
-          queueStatus: stored ? 'blocked' : null, attempts: marked && marked.record ? marked.record.attempts : null,
+          queueStatus: stored ? 'blocked' : null, payoutAddressMasked: L.maskPayoutAddress(payoutAddress || (enq.record && enq.record.payoutAddress)), attempts: marked && marked.record ? marked.record.attempts : null,
           refundStatus: 'requested_pending_operator_payout', paymentId, amount: refundAmount,
           network: payment.network || null, code: e.code || 'automatic_refund_blocked',
           note: `Automatic refund approved but not sent yet: ${e.message} Tap "Approve automatic refund" to retry once the outgoing wallet is ready; retrying can never double-pay.` });

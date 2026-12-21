@@ -49,6 +49,9 @@ function sanitizeAlert(event, fields, now) {
     amount: Number.isFinite(amount) ? amount : null,
     paymentId: cleanString(f.paymentId, 128),
     refundPaymentId: cleanString(f.refundPaymentId, 128),
+    // On-chain txid only (public chain data, e.g. manual_payout_sent);
+    // never an address, uid or secret — those stay unlisted above.
+    txid: cleanString(f.txid, 128),
     code: cleanString(f.code, 96),
     network: cleanString(f.network, 32),
     kind: cleanString(f.kind, 64),
@@ -203,8 +206,131 @@ function makeAdminStatusHandler(config, depsOverride) {
     return json(res, 200, out);
   };
 }
+// GET/POST /api/admin/manual-payouts — ADMIN_SECRET only (timing-safe
+// adminOk, rate-limited, body-capped). Manual-pay fallback while Pi
+// outgoing-wallet approval is blocked: Isaac pays the recipient manually
+// from the receiving (WRP) wallet, then marks the queue record paid.
+//   GET  -> pending/blocked queue records WITH each recipient's voluntary
+//           public payoutAddress (the one place the full address is
+//           returned; still never uid/seed/secret) + amount/kind/item/key.
+//   POST {idempotencyKey, txid (64 hex), amount, payoutAddress?} ->
+//           atomically pending/blocked -> manual_sent under the same
+//           distributed payout lock automatic payouts hold, so an
+//           automatic retry can never race/double-pay a manual payment.
+//           Amount must match the queue amount exactly; if payoutAddress
+//           (the address actually paid to) is supplied it must match the
+//           stored voluntary address. Same txid+amount re-mark is
+//           idempotent; conflicting txid/amount is refused. Requires the
+//           durable store — without it nothing is marked or faked.
+function makeManualPayoutsHandler(config, depsOverride) {
+  const { rateLimit, bodyTooLarge, isPlainBody } = require('./_ratelimit');
+  return async (req, res) => {
+    const { json } = (depsOverride && depsOverride.piJson) || require('./_pi');
+    const env = (depsOverride && depsOverride.env) || process.env;
+    const queue = require('./_queue');
+    const qd = { store: depsOverride && depsOverride.store, env,
+      fetch: depsOverride && depsOverride.fetch, now: depsOverride && depsOverride.now };
+    if (req.method === 'GET') {
+      if (!rateLimit(req, res, json, 'admin-manual-payouts-get', 60, depsOverride)) return;
+      if (!adminOk(req, env)) return json(res, 403, { error: 'Manual payout queue requires the admin secret.' });
+      const out = await queue.manualPayQueue(qd, 100);
+      if (!out.configured) {
+        return json(res, 503, { ok: false, configured: false, code: out.code, records: [],
+          error: 'Durable store not configured; manual payout queue unavailable.' });
+      }
+      return json(res, 200, { ok: true, configured: true, code: out.code,
+        truncated: Boolean(out.truncated), records: out.records });
+    }
+    if (req.method !== 'POST') return json(res, 405, { error: 'GET or POST only' });
+    if (!rateLimit(req, res, json, 'admin-manual-payouts-post', 30, depsOverride)) return;
+    if (bodyTooLarge(req)) return json(res, 413, { error: 'Request body too large' });
+    if (!adminOk(req, env)) return json(res, 403, { error: 'Manual payout marking requires the admin secret.' });
+    if (!isPlainBody(req.body || {})) return json(res, 400, { error: 'JSON object body required' });
+    const body = req.body || {};
+    const idempotencyKey = String(body.idempotencyKey || '');
+    if (!/^[A-Za-z0-9:_-]{1,64}$/.test(idempotencyKey)) {
+      return json(res, 400, { error: 'valid idempotencyKey required', code: 'invalid_idempotency_key' });
+    }
+    if (!queue.validTxid(body.txid)) {
+      return json(res, 400, { error: 'txid must be 64 hex characters', code: 'invalid_txid' });
+    }
+    if (queue.amountStroops(body.amount) === null) {
+      return json(res, 400, { error: 'amount must be a positive Pi amount (max 7 decimal places)', code: 'invalid_amount' });
+    }
+    if (body.payoutAddress !== undefined && body.payoutAddress !== null && body.payoutAddress !== '' &&
+        !queue.validPayoutAddress(body.payoutAddress)) {
+      return json(res, 400, { error: 'payoutAddress must be a valid public Pi address (G...)', code: 'invalid_payout_address' });
+    }
+    const store = queue.storeOf(qd);
+    if (!store.configured) {
+      return json(res, 503, { ok: false, code: 'store_not_configured',
+        error: 'Durable store not configured; refusing to mark manual payment without a durable record.' });
+    }
+    const held = await queue.acquirePayoutLock(qd);
+    if (!held.acquired) {
+      return json(res, held.code === 'payout_in_progress' ? 409 : 503,
+        { ok: false, code: held.code, marked: false,
+          error: 'Another payout is in progress or the payout lock is unavailable. Retry the same manual mark; it is idempotent.' });
+    }
+    try {
+      const out = await queue.markManualSent(qd, idempotencyKey,
+        { txid: body.txid, amount: body.amount, payoutAddress: body.payoutAddress });
+      if (!out.record && out.code === 'queue_record_missing') {
+        return json(res, 404, { ok: false, code: out.code, marked: false,
+          error: 'No queue record for that idempotencyKey.' });
+      }
+      if (!out.stored) {
+        return json(res, 409, { ok: false, code: out.code, marked: false,
+          queueStatus: out.record ? out.record.status : null,
+          error: out.code === 'manual_amount_mismatch'
+            ? 'Amount does not match the queued amount exactly; nothing marked.'
+            : out.code === 'manual_address_mismatch'
+              ? 'payoutAddress does not match the recipient address on file; nothing marked.'
+              : 'Queue record already paid with a different txid/amount; nothing changed.' });
+      }
+      const record = out.record;
+      // Sync the mission board state (best-effort under the same lock;
+      // owner-approve retry also self-heals from the queue record).
+      let missionSynced = false;
+      if (record.type === 'payout' && record.itemId) {
+        try {
+          const got = await store.getJSON('mission', record.itemId);
+          const mission = got.value;
+          if (mission && mission.status !== 'deleted' && String(mission.claimantUid || '') === String(record.uid || '')) {
+            if (mission.status !== 'paid' || mission.payoutStatus !== 'manual_sent') {
+              mission.status = 'paid';
+              mission.payoutStatus = 'manual_sent';
+              mission.updatedAt = new Date(depsOverride && depsOverride.now
+                ? depsOverride.now() : Date.now()).toISOString();
+              await store.pipelineRaw([
+                ['SET', store.key('mission', mission.id), JSON.stringify(mission)],
+                ['DEL', store.key('cache', 'missions-board-v1')],
+              ]);
+            }
+            missionSynced = true;
+          }
+        } catch (e) { /* queue record is terminal truth; mission syncs on retry */ }
+      }
+      if (out.changed) {
+        await emitAdminAlert('manual_payout_sent', {
+          app: (config && config.app) || 'HumanMissions',
+          amount: record.amount, paymentId: record.paymentId,
+          refundPaymentId: record.payoutPaymentId, txid: record.txid,
+          code: 'manual_payout_sent', network: record.network, kind: record.kind,
+        }, (depsOverride && depsOverride.alertDeps) || { env }).catch(() => {});
+      }
+      return json(res, 200, { ok: true, marked: true, changed: out.changed,
+        alreadyMarked: !out.changed, paidManual: true,
+        queueStatus: 'manual_sent', idempotencyKey,
+        type: record.type, kind: record.kind || null, itemId: record.itemId,
+        amount: record.amount, txid: record.txid,
+        manualSentAt: record.manualSentAt || record.sentAt || null,
+        network: record.network || null, missionSynced });
+    } finally { await queue.releasePayoutLock(held); }
+  };
+}
 module.exports = {
-  emitAdminAlert, sanitizeAlert, makeAdminStatusHandler,
+  emitAdminAlert, sanitizeAlert, makeAdminStatusHandler, makeManualPayoutsHandler,
   adminOk, networkOf, maskAddress, paymentSummary,
   WEBHOOK_TIMEOUT_MS, STATUS_HORIZON_TIMEOUT_MS,
 };

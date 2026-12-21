@@ -37,6 +37,39 @@
     return {ok: errors.length===0, errors};
   }
   function fundingAmount(reward){ const r=Number(reward); return Math.round((r + r*FEE_RATE)*10000)/10000; }
+  // Voluntary PUBLIC Pi payout address (manual-pay fallback, 21 Dec 2026).
+  // Strict Stellar StrKey account id: 'G' + 55 base32 chars (A-Z2-7),
+  // version byte 0x30, CRC16-XModem checksum verified locally — no
+  // dependency needed and the server re-validates with this same code.
+  // Secret seeds ('S...'), lowercase, embedded/leading/trailing
+  // whitespace and bad checksums are all rejected; nothing is trimmed
+  // or "fixed up", so a pasted seed can never be stored as an address.
+  function validatePublicPiAddress(value){
+    if(typeof value!=='string' || value.length!==56 || !/^G[A-Z2-7]{55}$/.test(value)){
+      return {ok:false, code:'invalid_payout_address'};
+    }
+    const alphabet='ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+    const bytes=[];
+    let bits=0, acc=0;
+    for(const ch of value){
+      acc=(acc<<5)|alphabet.indexOf(ch); bits+=5;
+      if(bits>=8){ bits-=8; bytes.push((acc>>bits)&0xff); }
+    }
+    if(bytes.length!==35 || bytes[0]!==0x30) return {ok:false, code:'invalid_payout_address'};
+    let crc=0;
+    for(let i=0;i<33;i++){
+      crc^=bytes[i]<<8;
+      for(let j=0;j<8;j++) crc=(crc&0x8000)?(((crc<<1)^0x1021)&0xffff):((crc<<1)&0xffff);
+    }
+    if(bytes[33]!==(crc&0xff) || bytes[34]!==((crc>>8)&0xff)){
+      return {ok:false, code:'invalid_payout_address'};
+    }
+    return {ok:true, address:value};
+  }
+  function maskPayoutAddress(address){
+    const s=String(address||'');
+    return s.length>10 ? s.slice(0,4)+'...'+s.slice(-4) : null;
+  }
   function reputation(completed, ratingSum, ratingCount) {
     const avg = ratingCount ? ratingSum/ratingCount : 0;
     const score = Math.min(100, Math.round(completed*4 + avg*12));
@@ -137,12 +170,16 @@
         itemId:r.itemId||prev.itemId, title:prev.title||'Mission refund',
         amount:r.amount, paymentId:r.paymentId||prev.paymentId,
         txid:r.txid||prev.txid||null,
-        status:r.status==='sent'?'refund_sent_automatic':'requested_pending_operator_payout',
+        // Server record may carry payoutAddressMasked (own record only);
+        // the full address is never sent to the client or stored locally.
+        payoutAddressMasked:r.payoutAddressMasked||prev.payoutAddressMasked||null,
+        status:r.status==='sent'?'refund_sent_automatic'
+          :(r.status==='manual_sent'?'refund_sent_manual':'requested_pending_operator_payout'),
         queueStatus:r.status, attempts:r.attempts||0,
         createdAt:prev.createdAt||r.createdAt,
       }));
     }
     return [...byKey.values()];
   }
-  return {networkSwitcher,isSandboxHost,isPiNetHost,detectPiBrowserContext,authUiState,MAINNET_PINET_HOST,TESTNET_PINET_HOST,CATEGORIES,BANNED,FEE_RATE,filterMissions,safetyCheck,validateMission,fundingAmount,reputation,canTransition,canDeleteLocalMission,refundOnDelete,mergeMissions,mergeRefunds};
+  return {networkSwitcher,isSandboxHost,isPiNetHost,detectPiBrowserContext,authUiState,MAINNET_PINET_HOST,TESTNET_PINET_HOST,CATEGORIES,BANNED,FEE_RATE,filterMissions,safetyCheck,validateMission,fundingAmount,reputation,canTransition,canDeleteLocalMission,refundOnDelete,mergeMissions,mergeRefunds,validatePublicPiAddress,maskPayoutAddress};
 });

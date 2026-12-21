@@ -278,9 +278,11 @@ function makePayoutHandler(config, depsOverride) {
       return json(res, 409, { error: 'Idempotency key already used for a different payout. Refusing to pay twice.',
         code: 'idempotency_key_conflict', payoutSent: false, stored });
     }
-    if (enq.record && enq.record.status === 'sent') {
+    if (enq.record && queue.isTerminalStatus(enq.record.status)) {
+      // Sent automatically OR paid manually: never execute again.
       return json(res, 200, { ok: true, payoutSent: true, alreadySent: true, stored,
-        queueStatus: 'sent', attempts: enq.record.attempts,
+        paidManual: enq.record.status === 'manual_sent',
+        queueStatus: enq.record.status, attempts: enq.record.attempts,
         paymentId: enq.record.payoutPaymentId, txid: enq.record.txid,
         amount, network: enq.record.network });
     }
