@@ -20,9 +20,15 @@
 const L = require('../logic');
 const { createStore, cleanId } = require('./_store');
 const queue = require('./_queue');
+const { rateLimit, bodyTooLarge, isPlainBody, safeError } = require('./_ratelimit');
 
 const MISSION_KIND = 'mission';
 const MISSION_INDEX = 'missions';
+const MISSION_SORTED_INDEX = 'missions-z'; // score = createdAt ms
+const BOARD_CAP = 50;
+const BOARD_CACHE_ID = 'missions-board-v1';
+const BOARD_CACHE_TTL_SEC = 60;
+const DELETED_TTL_SEC = 30 * 24 * 3600;
 
 function storeOf(deps) {
   const d = deps || {};
@@ -53,11 +59,24 @@ function publicMission(m) {
     createdAt: m.createdAt, updatedAt: m.updatedAt,
   };
 }
+// SET + board-cache invalidation in one pipeline (2 commands, same as
+// the old SET+SADD; index membership only changes on create/delete).
 async function saveMission(store, mission, deps) {
   mission.updatedAt = nowIso(deps);
-  const put = await store.setJSON(MISSION_KIND, mission.id, mission);
-  if (put.stored) await store.addToIndex(MISSION_INDEX, mission.id);
-  return put;
+  const r = await store.pipelineRaw([
+    ['SET', store.key(MISSION_KIND, mission.id), JSON.stringify(mission)],
+    ['DEL', store.key('cache', BOARD_CACHE_ID)],
+  ]);
+  return { ok: r.ok, code: r.code, stored: r.ok && r.results[0] === 'OK' };
+}
+function boardCacheHeaders(res) {
+  // Public board only: CDN absorbs repeat traffic; origin rebuilds are
+  // additionally shielded by the 60s Redis board cache below. Claim /
+  // approve always re-read the mission server-side, so <=15s board
+  // staleness cannot double-claim or double-pay.
+  if (res && typeof res.setHeader === 'function') {
+    res.setHeader('Cache-Control', 'public, s-maxage=15, stale-while-revalidate=60');
+  }
 }
 
 function makeMissionsHandler(config, depsOverride) {
@@ -69,22 +88,55 @@ function makeMissionsHandler(config, depsOverride) {
     const env = deps.env || process.env;
 
     if (req.method === 'GET') {
+      if (!rateLimit(req, res, json, 'missions-get', 120, deps)) return;
       if (!store.configured) {
         return json(res, 200, { ok: true, stored: false, code: 'store_not_configured', missions: [] });
       }
-      const list = await store.listJSON(MISSION_KIND, MISSION_INDEX, 200);
-      if (!list.ok) return json(res, 200, { ok: true, stored: false, code: list.code, missions: [] });
-      const missions = list.values
+      // Hot path: 1 Redis command (board cache) instead of SMEMBERS +
+      // up to 200 GETs per page load. Mutations DEL the cache, so a
+      // rebuild happens at most once per change / TTL window.
+      const cached = await store.getJSON('cache', BOARD_CACHE_ID);
+      if (!cached.ok) return json(res, 200, { ok: true, stored: false, code: cached.code, missions: [] });
+      if (cached.value && Array.isArray(cached.value.missions)) {
+        boardCacheHeaders(res);
+        return json(res, 200, { ok: true, stored: true, missions: cached.value.missions });
+      }
+      const sorted = await store.listJSONSorted(MISSION_KIND, MISSION_SORTED_INDEX, BOARD_CAP);
+      if (!sorted.ok) return json(res, 200, { ok: true, stored: false, code: sorted.code, missions: [] });
+      let values = sorted.values;
+      // One-time migration: missions created before the sorted index
+      // live only in the legacy set. Backfill once (flag-guarded), then
+      // never SMEMBERS on this path again.
+      const flag = await store.getJSON('cache', 'missions-z-backfilled');
+      if (flag.ok && !flag.value) {
+        const legacy = await store.listJSON(MISSION_KIND, MISSION_INDEX, 200);
+        if (legacy.ok && legacy.values.length) {
+          await store.pipelineRaw(legacy.values.filter(m => m.status !== 'deleted').map(m =>
+            ['ZADD', store.indexKey(MISSION_SORTED_INDEX),
+             String(Date.parse(m.createdAt) || 0), cleanId(m.id)]));
+          const seen = new Set(values.map(m => String(m.id)));
+          values = values.concat(legacy.values.filter(m => !seen.has(String(m.id))));
+        }
+        if (legacy.ok) await store.setJSON('cache', 'missions-z-backfilled', { at: nowIso(deps) });
+      }
+      const missions = values
         .filter(m => m.status !== 'deleted')
         .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+        .slice(0, BOARD_CAP)
         .map(publicMission);
+      await store.setJSON('cache', BOARD_CACHE_ID,
+        { missions, builtAt: nowIso(deps) }, { ttlSec: BOARD_CACHE_TTL_SEC });
+      boardCacheHeaders(res);
       return json(res, 200, { ok: true, stored: true, missions });
     }
     if (req.method !== 'POST') return json(res, 405, { error: 'GET or POST only' });
 
-    const token = (req.headers.authorization || '').replace('Bearer ', '');
-    if (!token) return json(res, 401, { error: 'Missing Pi access token' });
+    if (!rateLimit(req, res, json, 'missions-post', 60, deps)) return;
+    if (bodyTooLarge(req)) return json(res, 413, { error: 'Request body too large' });
+    const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+    if (!token || token.length > 4096) return json(res, 401, { error: 'Missing Pi access token' });
     const body = req.body || {};
+    if (!isPlainBody(body)) return json(res, 400, { error: 'JSON object body required' });
     const action = String(body.action || 'create');
     try {
       const me = await pi('/me', { method: 'GET', token });
@@ -99,7 +151,7 @@ function makeMissionsHandler(config, depsOverride) {
         const mission = {
           title: String(input.title || '').trim().slice(0, 160),
           description: String(input.description || '').trim().slice(0, 2000),
-          category: String(input.category || ''), country: String(input.country || '').trim().slice(0, 80),
+          category: String(input.category || '').slice(0, 80), country: String(input.country || '').trim().slice(0, 80),
           city: String(input.city || '').trim().slice(0, 80),
           language: String(input.language || '').trim().slice(0, 80),
           reward: Number(input.reward), deadline: String(input.deadline || '').slice(0, 32),
@@ -150,7 +202,12 @@ function makeMissionsHandler(config, depsOverride) {
         });
         const put = await store.setJSONIfAbsent(MISSION_KIND, id, record);
         if (!put.ok) return json(res, 202, { ok: true, stored: false, code: put.code, mission: publicMission(record) });
-        await store.addToIndex(MISSION_INDEX, id);
+        await store.pipelineRaw([
+          ['SADD', store.indexKey(MISSION_INDEX), id],
+          ['ZADD', store.indexKey(MISSION_SORTED_INDEX),
+           String(Date.parse(record.createdAt) || Date.now()), id],
+          ['DEL', store.key('cache', BOARD_CACHE_ID)],
+        ]);
         if (!put.created) {
           const raced = (await store.getJSON(MISSION_KIND, id)).value;
           if (raced && String(raced.ownerUid) === String(me.uid)) {
@@ -175,12 +232,39 @@ function makeMissionsHandler(config, depsOverride) {
           return json(res, 200, { ok: true, stored: true, alreadyClaimed: true, mission: publicMission(mission) });
         }
         if (mission.status !== 'open') return json(res, 409, { error: `Mission is ${mission.status}, not open` });
-        mission.status = 'claimed';
-        mission.claimantUid = String(me.uid); // captured server-side from /me
-        mission.claimantUsername = me.username || null;
-        mission.claimedAt = nowIso(deps);
-        await saveMission(store, mission, deps);
-        return json(res, 200, { ok: true, stored: true, mission: publicMission(mission) });
+        // Per-mission mutex + re-read inside it: two concurrent claims
+        // (or claim vs delete) can no longer both pass the open check
+        // and overwrite each other last-write-wins.
+        const lock = await store.acquireLock(`mission-${id}`, 15000);
+        if (!lock.ok) return json(res, 503, { error: 'Mission store unavailable; retry shortly', code: lock.code });
+        if (!lock.acquired) return json(res, 409, { error: 'Mission is being updated; retry shortly', code: 'mission_busy' });
+        try {
+          const fresh = (await store.getJSON(MISSION_KIND, id)).value;
+          if (!fresh || fresh.status === 'deleted') return json(res, 404, { error: 'Mission not found on server' });
+          if (String(fresh.ownerUid) === String(me.uid)) {
+            return json(res, 400, { error: 'You cannot claim your own mission' });
+          }
+          if (fresh.status === 'claimed' && String(fresh.claimantUid) === String(me.uid)) {
+            return json(res, 200, { ok: true, stored: true, alreadyClaimed: true, mission: publicMission(fresh) });
+          }
+          if (fresh.status !== 'open') return json(res, 409, { error: `Mission is ${fresh.status}, not open` });
+          // Funding already refunded to the poster: claiming would let
+          // approval pay the reward a second time from the float.
+          if (fresh.funding && fresh.funding.paymentId) {
+            const refundKey = ('refund-' + String(fresh.funding.paymentId))
+              .replace(/[^A-Za-z0-9:_-]/g, '-').slice(0, 64);
+            const refund = await store.getJSON(queue.QUEUE_KIND, refundKey);
+            if (refund.value && refund.value.status === 'sent') {
+              return json(res, 409, { error: 'Mission funding was already refunded; it cannot be claimed', code: 'mission_refunded' });
+            }
+          }
+          fresh.status = 'claimed';
+          fresh.claimantUid = String(me.uid); // captured server-side from /me
+          fresh.claimantUsername = me.username || null;
+          fresh.claimedAt = nowIso(deps);
+          await saveMission(store, fresh, deps);
+          return json(res, 200, { ok: true, stored: true, mission: publicMission(fresh) });
+        } finally { await store.releaseLock(`mission-${id}`, lock.token).catch(() => {}); }
       }
 
       if (action === 'proof') {
@@ -217,6 +301,16 @@ function makeMissionsHandler(config, depsOverride) {
         const amount = Number(mission.reward);
         const idempotencyKey = ('payout-' + mission.id).replace(/[^A-Za-z0-9:_-]/g, '-').slice(0, 64);
         const qd = queueDeps(deps, store);
+        const held = await queue.acquirePayoutLock(qd);
+        if (!held.acquired) {
+          return json(res, 202, { ok: true, stored: true, payoutSent: false,
+            payoutStatus: 'approved_pending_payout', code: held.code,
+            note: held.code === 'payout_in_progress'
+              ? 'Proof approved. Another payout is in progress; approving again in a moment retries the same queued payout and can never double-pay.'
+              : 'Proof approved. Payout lock unavailable; approving again retries the same queued payout and can never double-pay.',
+            mission: publicMission(mission) });
+        }
+        try {
         const enq = await queue.enqueue(qd, {
           idempotencyKey, type: 'payout', amount, itemId: mission.id,
           paymentId: mission.funding ? mission.funding.paymentId : null,
@@ -264,22 +358,41 @@ function makeMissionsHandler(config, depsOverride) {
             note: `Proof approved. Payout is queued but not sent yet: ${e.message} Approving again retries the same queued payout and can never double-pay.`,
             mission: publicMission(mission) });
         }
+        } finally { await queue.releasePayoutLock(held); }
       }
 
       if (action === 'delete') {
         if (String(mission.ownerUid) !== String(me.uid)) {
           return json(res, 403, { error: 'Only the poster can delete this mission' });
         }
-        if (!['open', 'cancelled'].includes(mission.status)) {
-          return json(res, 409, { error: `Mission is ${mission.status}; only an unclaimed mission can be deleted` });
-        }
-        mission.status = 'deleted'; mission.deletedAt = nowIso(deps);
-        await saveMission(store, mission, deps);
-        return json(res, 200, { ok: true, stored: true, deleted: true, missionId: mission.id });
+        const lock = await store.acquireLock(`mission-${id}`, 15000);
+        if (!lock.ok) return json(res, 503, { error: 'Mission store unavailable; retry shortly', code: lock.code });
+        if (!lock.acquired) return json(res, 409, { error: 'Mission is being updated; retry shortly', code: 'mission_busy' });
+        try {
+          const fresh = (await store.getJSON(MISSION_KIND, id)).value;
+          if (!fresh || fresh.status === 'deleted') return json(res, 404, { error: 'Mission not found on server' });
+          if (String(fresh.ownerUid) !== String(me.uid)) {
+            return json(res, 403, { error: 'Only the poster can delete this mission' });
+          }
+          if (!['open', 'cancelled'].includes(fresh.status)) {
+            return json(res, 409, { error: `Mission is ${fresh.status}; only an unclaimed mission can be deleted` });
+          }
+          fresh.status = 'deleted'; fresh.deletedAt = nowIso(deps); fresh.updatedAt = nowIso(deps);
+          // Tombstone kept 30d (id-reuse guard), removed from both
+          // indexes immediately so lists stop paying for it forever.
+          await store.pipelineRaw([
+            ['SET', store.key(MISSION_KIND, id), JSON.stringify(fresh)],
+            ['SREM', store.indexKey(MISSION_INDEX), id],
+            ['ZREM', store.indexKey(MISSION_SORTED_INDEX), id],
+            ['EXPIRE', store.key(MISSION_KIND, id), String(DELETED_TTL_SEC)],
+            ['DEL', store.key('cache', BOARD_CACHE_ID)],
+          ]);
+          return json(res, 200, { ok: true, stored: true, deleted: true, missionId: fresh.id });
+        } finally { await store.releaseLock(`mission-${id}`, lock.token).catch(() => {}); }
       }
 
       return json(res, 400, { error: 'Unknown action (create, claim, proof, approve, delete)' });
-    } catch (e) { return json(res, e.status || 500, { error: e.message }); }
+    } catch (e) { const se = safeError(e); return json(res, se.status, { error: se.error }); }
   };
 }
 
@@ -295,15 +408,16 @@ function makeRefundsHandler(config, depsOverride) {
       return makeRefundHandler(config, depsOverride)(req, res);
     }
     if (req.method !== 'GET') return json(res, 405, { error: 'GET or POST only' });
-    const token = (req.headers.authorization || '').replace('Bearer ', '');
-    if (!token) return json(res, 401, { error: 'Missing Pi access token' });
+    if (!rateLimit(req, res, json, 'refunds-get', 60, deps)) return;
+    const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+    if (!token || token.length > 4096) return json(res, 401, { error: 'Missing Pi access token' });
     try {
       const me = await pi('/me', { method: 'GET', token });
       const store = storeOf(deps);
       const out = await queue.queueForUser(queueDeps(deps, store), me.uid, 'refund');
       return json(res, 200, { ok: true, stored: out.stored, code: out.code, refunds: out.records });
-    } catch (e) { return json(res, e.status || 500, { error: e.message }); }
+    } catch (e) { const se = safeError(e); return json(res, se.status, { error: se.error }); }
   };
 }
 
-module.exports = { makeMissionsHandler, makeRefundsHandler, publicMission, MISSION_INDEX, MISSION_KIND };
+module.exports = { makeMissionsHandler, makeRefundsHandler, publicMission, MISSION_INDEX, MISSION_KIND, MISSION_SORTED_INDEX, BOARD_CAP, BOARD_CACHE_ID };

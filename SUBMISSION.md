@@ -39,21 +39,14 @@ Optional push alerts: set env `ADMIN_ALERT_WEBHOOK_URL` (Production and Preview 
 
 Live status snapshot: `GET https://humanmissions.vercel.app/api/admin/status` (Mainnet) or `GET https://humanmissions-sandbox.vercel.app/api/admin/status` (Testnet), header `x-admin-secret: <ADMIN_SECRET value>` (value stays in Vercel env / Isaac's hands, never in chat or repo). Returns network, outgoing wallet configured/seed-valid/masked address/balance when Horizon answers, incomplete App-to-User payments count/total/ids/amounts/status, and whether the alert webhook is configured. No secrets, uids or full addresses are returned; without the secret it returns 403.
 
-## Cross-device missions, refund/payout queue + optional Upstash store
+## Cross-device missions, refund/payout queue + Upstash store (configured, shared free DB)
 
-With no store configured the app works exactly as before: missions/refunds
+If the store is unreachable the app falls back: missions/refunds
 are device-local (`localStorage`) and refund/payout outcomes are visible
-in Vercel Logs (`PI_ADMIN_ALERT`) + the admin status snapshot. Configuring
-the optional store turns on shared records:
+in Vercel Logs (`PI_ADMIN_ALERT`) + the admin status snapshot. The configured store provides shared records:
 
 - **Store:** Upstash Redis via its REST API (`api/_store.js`), server env
-  only: `UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN` (the Vercel Marketplace aliases `KV_REST_API_URL` + `KV_REST_API_TOKEN` are also accepted). Setup:
-  create a free Upstash Redis database, copy its REST URL + token into
-  Vercel env, redeploy. **Use separate databases per environment** — one
-  database for **Production (Mainnet)** values scoped to Production in
-  Vercel, and a different database for **Preview (Testnet)** scoped to
-  Preview — so Mainnet and Testnet records can never mix (keys are also
-  network-namespaced as a second guard). Never commit the token or expose
+  only: `UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN` (the Vercel Marketplace aliases `KV_REST_API_URL` + `KV_REST_API_TOKEN` are also accepted). Configured 21 Dec 2026: one shared Free database (`pi-apps-shared`, $0/no card) connected to all three projects Production+Preview; app+network-namespaced keys separate apps and Mainnet/Testnet. Shared free limits: 500K commands/month, 250 MB, 10 GB/month. Never commit the token or expose
   it to the client. If Redis is unreachable/times out (3s), endpoints
   answer `stored:false` and the client falls back to local records; a
   store outage never blocks or fakes a payment.

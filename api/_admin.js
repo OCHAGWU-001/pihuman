@@ -124,9 +124,11 @@ function paymentSummary(p) {
 // (total/pending/blocked/sent, refunds/payouts). Never returns seeds, API
 // keys, uids, queue records or full wallet addresses.
 function makeAdminStatusHandler(config, depsOverride) {
+  const { rateLimit } = require('./_ratelimit');
   return async (req, res) => {
     const { pi, json } = (depsOverride && depsOverride.piJson) || require('./_pi');
     if (!['GET', 'POST'].includes(req.method)) return json(res, 405, { error: 'GET or POST only' });
+    if (!rateLimit(req, res, json, 'admin-status', 60, depsOverride)) return;
     const env = (depsOverride && depsOverride.env) || process.env;
     if (!adminOk(req, env)) return json(res, 403, { error: 'Admin status requires the admin secret.' });
     const network = networkOf(env);
@@ -142,7 +144,7 @@ function makeAdminStatusHandler(config, depsOverride) {
         storeConfigured: require('./_store').storeConfigured(env),
       },
       store: { configured: require('./_store').storeConfigured(env) },
-      queue: { counts: null, code: null },
+      queue: { counts: null, code: null, truncated: false },
       outgoing: {
         configured: Boolean(String(env.PI_WALLET_SEED || '').trim()),
         seedValid: false,
@@ -183,6 +185,7 @@ function makeAdminStatusHandler(config, depsOverride) {
       out.config.storeConfigured = q.configured;
       out.queue.counts = q.counts;
       out.queue.code = q.code;
+      out.queue.truncated = Boolean(q.truncated);
     } catch (e) {
       out.queue.code = 'store_unavailable';
     }

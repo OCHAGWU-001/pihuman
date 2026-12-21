@@ -69,10 +69,19 @@ function withTimeout(promise, label, ms) {
 }
 
 let queue = Promise.resolve();
+let serializedPending = 0;
+const SERIALIZED_MAX_PENDING = 8;
 function serialized(fn) {
+  // Bounded: an unbounded promise chain lets a burst of payout calls
+  // pile up in one instance until the function times out mid-flight.
+  if (serializedPending >= SERIALIZED_MAX_PENDING) {
+    return Promise.reject(fail(503, 'payout_busy',
+      'Too many payouts already in progress on this instance. Retry with the SAME idempotencyKey.'));
+  }
+  serializedPending += 1;
   const run = queue.then(fn, fn);
   queue = run.catch(() => {});
-  return run;
+  return run.finally(() => { serializedPending -= 1; });
 }
 
 async function executePayout({ config, input, deps }) {
@@ -220,16 +229,23 @@ async function executePayout({ config, input, deps }) {
 }
 
 function makePayoutHandler(config, depsOverride) {
+  const { rateLimit, bodyTooLarge, isPlainBody } = require('./_ratelimit');
   return async (req, res) => {
     const { json } = require('./_pi');
     if (req.method !== 'POST') return json(res, 405, { error: 'POST only' });
+    if (!rateLimit(req, res, json, 'payout-post', 30, depsOverride)) return;
+    if (bodyTooLarge(req)) return json(res, 413, { error: 'Request body too large' });
+    if (!isPlainBody(req.body || {})) return json(res, 400, { error: 'JSON object body required' });
     const env = (depsOverride && depsOverride.env) || process.env;
     if (!adminOk(req, env)) {
       return json(res, 403, { error: 'Payout requires operator approval (admin secret).' });
     }
     const body = req.body || {};
-    const itemId = body.itemId || body[config.itemField];
-    const uid = body.uid;
+    const itemId = String(body.itemId || body[config.itemField] || '').slice(0, 128);
+    const uid = String(body.uid || '');
+    if (!/^[A-Za-z0-9:_.-]{1,128}$/.test(uid)) {
+      return json(res, 400, { error: 'valid uid required' });
+    }
     const idempotencyKey = String(body.idempotencyKey || '');
     const amount = validAmount(body.amount, env);
     if (!itemId || !uid || amount === null) {
@@ -244,6 +260,15 @@ function makePayoutHandler(config, depsOverride) {
     const queue = require('./_queue');
     const qd = { store: depsOverride && depsOverride.store, env,
       fetch: depsOverride && depsOverride.fetch, now: depsOverride && depsOverride.now };
+    const held = await queue.acquirePayoutLock(qd);
+    if (!held.acquired) {
+      return json(res, held.code === 'payout_in_progress' ? 409 : 503,
+        { error: held.code === 'payout_in_progress'
+            ? 'Another payout is in progress. Retry with the SAME idempotencyKey.'
+            : 'Payout lock unavailable. Retry with the SAME idempotencyKey.',
+          code: held.code, payoutSent: false, stored: false });
+    }
+    try {
     const enq = await queue.enqueue(qd, { idempotencyKey,
       type: body.kind === 'refund' ? 'refund' : 'payout', amount,
       itemId: String(itemId), paymentId: body.paymentId || null,
@@ -298,6 +323,7 @@ function makePayoutHandler(config, depsOverride) {
           queueStatus: stored ? 'blocked' : null,
           attempts: marked && marked.record ? marked.record.attempts : null }, extra));
     }
+    } finally { await queue.releasePayoutLock(held); }
   };
 }
 

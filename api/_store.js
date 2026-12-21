@@ -125,10 +125,44 @@ function createStore(deps) {
       const r = await command(['GET', key(kind, id)]);
       return { ok: r.ok, code: r.code, value: r.ok ? parseJson(r.result) : null };
     },
-    // -> {ok, code, stored}
-    async setJSON(kind, id, value) {
-      const r = await command(['SET', key(kind, id), JSON.stringify(value)]);
+    // -> {ok, code, stored}; opts.ttlSec adds EX (cache/tombstone expiry).
+    async setJSON(kind, id, value, opts) {
+      const args = ['SET', key(kind, id), JSON.stringify(value)];
+      if (opts && opts.ttlSec) args.push('EX', String(Math.max(1, Math.floor(opts.ttlSec))));
+      const r = await command(args);
       return { ok: r.ok, code: r.code, stored: r.ok && r.result === 'OK' };
+    },
+    async del(kind, id) {
+      const r = await command(['DEL', key(kind, id)]);
+      return { ok: r.ok, code: r.code, stored: r.ok };
+    },
+    async expire(kind, id, ttlSec) {
+      const r = await command(['EXPIRE', key(kind, id), String(Math.max(1, Math.floor(ttlSec)))]);
+      return { ok: r.ok, code: r.code, stored: r.ok };
+    },
+    // Raw pipeline (each command still counts against the Upstash quota;
+    // this only saves round-trips). -> {ok, code, results}
+    pipelineRaw: pipeline,
+    // Atomic Lua (EVAL): one command, no check-then-set race.
+    async evalRaw(script, keys, args) {
+      const r = await command(['EVAL', script, String(keys.length), ...keys, ...(args || [])]);
+      return { ok: r.ok, code: r.code, result: r.result };
+    },
+    // Distributed lock: SET NX PX with a random token; release only via
+    // compare-and-delete Lua so an expired-then-reacquired lock is never
+    // deleted by its previous holder. -> {ok, code, acquired, token}
+    async acquireLock(name, ttlMs) {
+      const token = crypto.randomBytes(16).toString('hex');
+      const r = await command(['SET', `${ns}:lock:${cleanId(name)}`, token,
+        'NX', 'PX', String(Math.max(1000, Math.floor(ttlMs || 15000)))]);
+      return { ok: r.ok, code: r.code, acquired: r.ok && r.result === 'OK', token };
+    },
+    async releaseLock(name, token) {
+      if (!token) return { ok: true, code: null, stored: false };
+      const r = await command(['EVAL',
+        "-- hm-lock-release-v1\nif redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end",
+        '1', `${ns}:lock:${cleanId(name)}`, String(token)]);
+      return { ok: r.ok, code: r.code, stored: r.ok };
     },
     // Atomic create-if-absent (idempotent queue/mission creation).
     // -> {ok, code, stored, created}
@@ -144,17 +178,38 @@ function createStore(deps) {
       const r = await command(['SREM', indexKey(name), cleanId(id)]);
       return { ok: r.ok, code: r.code, stored: r.ok };
     },
-    // Read an index set and fetch every JSON record in one pipeline.
-    // -> {ok, code, values:[record,...]} (missing/corrupt records skipped)
+    // Read an index set and fetch records in one pipeline. SMEMBERS
+    // returns the WHOLE set (unbounded as the index grows) and slice()
+    // picks an arbitrary subset — prefer listJSONSorted for hot paths;
+    // this remains for legacy backfill + admin counts. `total` is the
+    // full index size so callers can flag truncation.
+    // -> {ok, code, values:[record,...], total}
     async listJSON(kind, indexName, cap) {
       const limit = Math.max(1, Math.min(Number(cap) || 200, 500));
       const members = await command(['SMEMBERS', indexKey(indexName)]);
-      if (!members.ok) return { ok: false, code: members.code, values: [] };
-      const ids = (Array.isArray(members.result) ? members.result : []).slice(0, limit);
-      if (!ids.length) return { ok: true, code: null, values: [] };
+      if (!members.ok) return { ok: false, code: members.code, values: [], total: 0 };
+      const all = Array.isArray(members.result) ? members.result : [];
+      const ids = all.slice(0, limit);
+      if (!ids.length) return { ok: true, code: null, values: [], total: 0 };
       const got = await pipeline(ids.map(id => ['GET', key(kind, id)]));
-      if (!got.ok) return { ok: false, code: got.code, values: [] };
-      return { ok: true, code: null, values: got.results.map(parseJson).filter(Boolean) };
+      if (!got.ok) return { ok: false, code: got.code, values: [], total: all.length };
+      return { ok: true, code: null, values: got.results.map(parseJson).filter(Boolean), total: all.length };
+    },
+    // Sorted index (score = createdAt ms): ZREVRANGE reads only the
+    // newest `cap` ids, so list cost stays bounded as records grow.
+    async addToSortedIndex(name, id, score) {
+      const r = await command(['ZADD', indexKey(name), String(Number(score) || 0), cleanId(id)]);
+      return { ok: r.ok, code: r.code, stored: r.ok };
+    },
+    async listJSONSorted(kind, indexName, cap) {
+      const limit = Math.max(1, Math.min(Number(cap) || 50, 500));
+      const range = await command(['ZREVRANGE', indexKey(indexName), '0', String(limit - 1)]);
+      if (!range.ok) return { ok: false, code: range.code, values: [], ids: [] };
+      const ids = Array.isArray(range.result) ? range.result : [];
+      if (!ids.length) return { ok: true, code: null, values: [], ids: [] };
+      const got = await pipeline(ids.map(id => ['GET', key(kind, id)]));
+      if (!got.ok) return { ok: false, code: got.code, values: [], ids };
+      return { ok: true, code: null, values: got.results.map(parseJson).filter(Boolean), ids };
     },
   };
 }
