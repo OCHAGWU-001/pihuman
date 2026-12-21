@@ -52,11 +52,23 @@
     if(!username) return true;
     return m.poster==='@'+username || m.poster==='Demo poster';
   }
+
+  // Refund-on-delete: deleting an unclaimed mission requests a refund of the
+  // funded amount. This only classifies the request — Pi has no automatic
+  // reversal, so a real refund is a separate App-to-User payout by the
+  // operator from the outgoing app wallet. Never claim it is already sent.
+  function refundOnDelete(m, username){
+    if(!canDeleteLocalMission(m, username)) return {eligible:false, refundNeeded:false, amount:0, status:'not_eligible', label:'Only your own unclaimed local mission can be deleted with a refund request.'};
+    const amount = Number(m.funding&&m.funding.amount) || fundingAmount(m.reward);
+    if(m.demo || (m.funding&&m.funding.demo)) return {eligible:true, refundNeeded:false, amount:0, status:'no_refund_demo', label:'Demo mission — no real Pi was paid, so no refund is needed.'};
+    if(m.funding&&m.funding.paymentId) return {eligible:true, refundNeeded:true, amount, paymentId:m.funding.paymentId, txid:m.funding.txid||null, status:'requested_pending_operator_payout', label:'Refund requested — pending operator payout. Not sent yet.'};
+    return {eligible:true, refundNeeded:true, amount, paymentId:null, txid:null, status:'requested_payment_unverified', label:'Refund requested — no payment record on this device; the operator must verify the original payment before paying.'};
+  }
   // Pi Testnet sandbox detection: staging/sandbox hostnames, localhost, or ?sandbox.
   // Production hostnames contain none of these markers and stay sandbox:false.
   function isSandboxHost(hostname, search){
     const h=String(hostname||'').toLowerCase();
     return h==='localhost'||h==='127.0.0.1'||h.includes('sandbox')||h.includes('staging')||new URLSearchParams(search||'').has('sandbox');
   }
-  return {isSandboxHost,CATEGORIES,BANNED,FEE_RATE,filterMissions,safetyCheck,validateMission,fundingAmount,reputation,canTransition,canDeleteLocalMission};
+  return {isSandboxHost,CATEGORIES,BANNED,FEE_RATE,filterMissions,safetyCheck,validateMission,fundingAmount,reputation,canTransition,canDeleteLocalMission,refundOnDelete};
 });
