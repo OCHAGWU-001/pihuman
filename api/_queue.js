@@ -5,17 +5,33 @@
 // proof approval and operator payout retries all converge on the same
 // record and can never double-pay.
 //
-// Record: {id, type:'refund'|'payout', status:'pending'|'blocked'|'sent',
-// attempts, amount, itemId, paymentId (original funding payment for a
-// refund), payoutPaymentId, txid, network, code, kind, createdAt,
-// updatedAt, lastAttemptAt, sentAt, uid}. The uid is SERVER-ONLY: it is
-// needed to pay the right Pioneer on retry, and publicQueueRecord() is the
-// only shape allowed to leave the server (client + admin). It must never
-// reach logs, PI_ADMIN_ALERT payloads or any response.
+// Record: {id, type:'refund'|'payout',
+// status:'pending'|'blocked'|'sent'|'manual_sent', attempts, amount,
+// itemId, paymentId (original funding payment for a refund),
+// payoutPaymentId, txid, network, code, kind, createdAt, updatedAt,
+// lastAttemptAt, sentAt, manualSentAt, uid, payoutAddress}. The uid and
+// the recipient's voluntary PUBLIC payoutAddress are SERVER-ONLY:
+// publicQueueRecord() (own-user shape, masked address only) is the only
+// shape allowed to leave the server, except the dedicated ADMIN_SECRET
+// manual-pay queue endpoint which returns the full address so Isaac can
+// pay manually from the receiving (WRP) wallet while Pi outgoing-wallet
+// approval is blocked. Neither uid nor address may ever reach logs,
+// PI_ADMIN_ALERT payloads, public lists or admin-status summaries.
+// 'sent' and 'manual_sent' are both terminal/immutable: automatic
+// payout/refund retries treat manual_sent exactly like sent and never
+// execute again, so a manual payment can never be double-paid.
 //
 // With no store configured every function degrades gracefully
 // ({stored:false}) and behaviour is exactly the pre-queue logs-only flow.
 const { createStore, uidIndexId, cleanId } = require('./_store');
+const L = require('../logic');
+
+const TERMINAL_STATUSES = ['sent', 'manual_sent'];
+function isTerminalStatus(status) { return TERMINAL_STATUSES.includes(status); }
+function validPayoutAddress(value) {
+  const v = L.validatePublicPiAddress(value);
+  return v.ok ? v.address : null;
+}
 
 const QUEUE_INDEX = 'queue';
 const QUEUE_KIND = 'queue';
@@ -36,6 +52,10 @@ function publicQueueRecord(r) {
     network: r.network || null, code: r.code || null, kind: r.kind || null,
     createdAt: r.createdAt, updatedAt: r.updatedAt,
     lastAttemptAt: r.lastAttemptAt || null, sentAt: r.sentAt || null,
+    manualSentAt: r.manualSentAt || null,
+    paidManual: r.status === 'manual_sent',
+    // Own-record shape only: masked, never the full address.
+    payoutAddressMasked: L.maskPayoutAddress(r.payoutAddress),
   };
 }
 
@@ -56,7 +76,11 @@ async function enqueue(deps, input) {
     network: input.network || store.network, code: null,
     kind: input.kind || null,
     uid: String(input.uid || ''),
+    // Voluntary public address, re-validated here (checksum) even though
+    // callers validate first; an invalid value is dropped, never stored.
+    payoutAddress: validPayoutAddress(input.payoutAddress),
     createdAt: ts, updatedAt: ts, lastAttemptAt: null, sentAt: null,
+    manualSentAt: null,
   };
   const put = await store.setJSONIfAbsent(QUEUE_KIND, id, fresh);
   if (!put.ok) return { stored: false, code: put.code, record: null, created: false };
@@ -74,6 +98,14 @@ async function enqueue(deps, input) {
       String(existing.itemId) !== fresh.itemId) {
     return { stored: true, code: 'idempotency_key_conflict', record: existing, created: false, conflict: true };
   }
+  // Recipient (re)supplied their voluntary public address on a retry:
+  // update the private field atomically, but never on a terminal record
+  // (a sent/manual_sent record is immutable) and never for another uid.
+  if (fresh.payoutAddress && fresh.payoutAddress !== existing.payoutAddress &&
+      !isTerminalStatus(existing.status)) {
+    const upd = await setPayoutAddress(deps, id, fresh.uid, fresh.payoutAddress);
+    if (upd.record) return { stored: true, code: null, record: upd.record, created: false };
+  }
   return { stored: true, code: null, record: existing, created: false };
 }
 
@@ -82,7 +114,7 @@ local cur = redis.call('GET', KEYS[1])
 if not cur then return false end
 local rec = cjson.decode(cur)
 local patch = cjson.decode(ARGV[1])
-if rec.status == 'sent' and patch.status and patch.status ~= 'sent' then return cur end
+if rec.status == 'sent' or rec.status == 'manual_sent' then return cur end
 for k, v in pairs(patch) do rec[k] = v end
 rec.updatedAt = ARGV[2]
 local out = cjson.encode(rec)
@@ -92,7 +124,7 @@ const ATTEMPT_SCRIPT = `-- hm-queue-attempt-v1
 local cur = redis.call('GET', KEYS[1])
 if not cur then return false end
 local rec = cjson.decode(cur)
-if rec.status == 'sent' then return cur end
+if rec.status == 'sent' or rec.status == 'manual_sent' then return cur end
 rec.attempts = (tonumber(rec.attempts) or 0) + 1
 rec.status = 'pending'
 rec.code = cjson.null
@@ -128,6 +160,136 @@ async function recordAttempt(deps, id) {
   const record = parseRecord(r.result);
   if (!record) return { stored: false, code: 'queue_record_missing', record: null };
   return { stored: true, code: null, record };
+}
+
+// Recipient updates their voluntary public payout address (single atomic
+// EVAL): only the record's own uid, only while pending/blocked. A
+// terminal record keeps the address it was paid to, forever.
+const ADDRESS_SCRIPT = `-- hm-queue-address-v1
+local cur = redis.call('GET', KEYS[1])
+if not cur then return cjson.encode({ok=false, code='queue_record_missing'}) end
+local rec = cjson.decode(cur)
+if tostring(rec.uid or '') ~= ARGV[2] then return cjson.encode({ok=false, code='payout_address_uid_mismatch', record=rec}) end
+if rec.status == 'sent' or rec.status == 'manual_sent' then
+  if rec.payoutAddress == ARGV[1] then return cjson.encode({ok=true, changed=false, record=rec}) end
+  return cjson.encode({ok=false, code='queue_already_paid', record=rec})
+end
+local changed = rec.payoutAddress ~= ARGV[1]
+rec.payoutAddress = ARGV[1]
+rec.payoutAddressUpdatedAt = ARGV[3]
+rec.updatedAt = ARGV[3]
+redis.call('SET', KEYS[1], cjson.encode(rec))
+return cjson.encode({ok=true, changed=changed, record=rec})`;
+async function setPayoutAddress(deps, id, uid, address) {
+  const valid = validPayoutAddress(address);
+  if (!valid) return { stored: false, code: 'invalid_payout_address', record: null };
+  const store = storeOf(deps);
+  if (!store.configured) return { stored: false, code: 'store_not_configured', record: null };
+  const r = await store.evalRaw(ADDRESS_SCRIPT, [store.key(QUEUE_KIND, cleanId(id))],
+    [valid, String(uid || ''), nowIso(deps)]);
+  if (!r.ok) return { stored: false, code: r.code, record: null };
+  const out = parseRecord(r.result);
+  if (!out) return { stored: false, code: 'store_unavailable', record: null };
+  return { stored: Boolean(out.ok), code: out.code || null,
+    changed: Boolean(out.changed), record: out.record || null };
+}
+
+// Manual-paid marking (single atomic EVAL, caller also holds the
+// distributed payout lock): only pending/blocked -> manual_sent, amount
+// must match the queue amount exactly (compared in stroops, 1e-7 Pi),
+// txid is stored normalized. Re-marking with the SAME txid+amount is
+// idempotent (changed:false); a different txid/amount on a terminal
+// record is a conflict and changes nothing. If the admin confirms the
+// address actually paid to (ARGV[4], may be empty), it must equal the
+// stored voluntary address — guarding against the address changing
+// between reading the manual queue and sending the manual payment.
+const MANUAL_SCRIPT = `-- hm-queue-manual-v1
+local cur = redis.call('GET', KEYS[1])
+if not cur then return cjson.encode({ok=false, code='queue_record_missing'}) end
+local rec = cjson.decode(cur)
+local wantStroops = tonumber(ARGV[2])
+local haveStroops = math.floor((tonumber(rec.amount) or 0) * 10000000 + 0.5)
+if rec.status == 'sent' or rec.status == 'manual_sent' then
+  if rec.txid == ARGV[1] and haveStroops == wantStroops then
+    return cjson.encode({ok=true, changed=false, record=rec})
+  end
+  return cjson.encode({ok=false, code='manual_mark_conflict', record=rec})
+end
+if rec.status ~= 'pending' and rec.status ~= 'blocked' then
+  return cjson.encode({ok=false, code='manual_mark_conflict', record=rec})
+end
+if haveStroops ~= wantStroops then
+  return cjson.encode({ok=false, code='manual_amount_mismatch', record=rec})
+end
+if ARGV[4] ~= '' and rec.payoutAddress ~= ARGV[4] then
+  return cjson.encode({ok=false, code='manual_address_mismatch', record=rec})
+end
+rec.status = 'manual_sent'
+rec.txid = ARGV[1]
+rec.code = 'manual_payout_sent'
+rec.sentAt = ARGV[3]
+rec.manualSentAt = ARGV[3]
+rec.updatedAt = ARGV[3]
+redis.call('SET', KEYS[1], cjson.encode(rec))
+return cjson.encode({ok=true, changed=true, record=rec})`;
+function validTxid(value) {
+  return typeof value === 'string' && /^[0-9a-fA-F]{64}$/.test(value)
+    ? value.toLowerCase() : null;
+}
+function amountStroops(amount) {
+  const n = Number(amount);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const stroops = Math.round(n * 1e7);
+  if (Math.abs(n * 1e7 - stroops) > 1e-6) return null; // max 7dp
+  return stroops;
+}
+async function markManualSent(deps, id, input) {
+  const inp = input || {};
+  const txid = validTxid(inp.txid);
+  if (!txid) return { stored: false, code: 'invalid_txid', record: null };
+  const stroops = amountStroops(inp.amount);
+  if (stroops === null) return { stored: false, code: 'invalid_amount', record: null };
+  let confirmAddress = '';
+  if (inp.payoutAddress !== undefined && inp.payoutAddress !== null && inp.payoutAddress !== '') {
+    confirmAddress = validPayoutAddress(inp.payoutAddress);
+    if (!confirmAddress) return { stored: false, code: 'invalid_payout_address', record: null };
+  }
+  const store = storeOf(deps);
+  if (!store.configured) return { stored: false, code: 'store_not_configured', record: null };
+  const r = await store.evalRaw(MANUAL_SCRIPT, [store.key(QUEUE_KIND, cleanId(id))],
+    [txid, String(stroops), nowIso(deps), confirmAddress]);
+  if (!r.ok) return { stored: false, code: r.code, record: null };
+  const out = parseRecord(r.result);
+  if (!out) return { stored: false, code: 'store_unavailable', record: null };
+  return { stored: Boolean(out.ok), code: out.code || null,
+    changed: Boolean(out.changed), record: out.record || null };
+}
+
+// Admin manual-pay queue (ADMIN_SECRET endpoint only): pending/blocked
+// records WITH the full voluntary payout address Isaac needs to pay
+// manually, but still never the uid. Capped; counts stay in queueCounts.
+async function manualPayQueue(deps, cap) {
+  const store = storeOf(deps);
+  if (!store.configured) return { configured: false, code: 'store_not_configured', records: [] };
+  const list = await store.listJSON(QUEUE_KIND, QUEUE_INDEX, 200);
+  if (!list.ok) return { configured: true, code: list.code, records: [] };
+  const limit = Math.max(1, Math.min(Number(cap) || 100, 100));
+  const records = list.values
+    .filter(r => r.status === 'pending' || r.status === 'blocked')
+    .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)))
+    .slice(0, limit)
+    .map(r => ({
+      idempotencyKey: r.id, type: r.type, kind: r.kind || null,
+      status: r.status, amount: r.amount, itemId: r.itemId,
+      paymentId: r.paymentId || null, payoutPaymentId: r.payoutPaymentId || null,
+      network: r.network || null, code: r.code || null,
+      attempts: r.attempts || 0,
+      payoutAddress: validPayoutAddress(r.payoutAddress),
+      payoutAddressMasked: L.maskPayoutAddress(r.payoutAddress),
+      createdAt: r.createdAt, updatedAt: r.updatedAt,
+    }));
+  return { configured: true, code: null, records,
+    truncated: (list.total || 0) > 200 };
 }
 
 // Distributed payout lock (traffic audit): the in-process serializer in
@@ -176,7 +338,7 @@ async function queueCounts(deps) {
   }
   const list = await store.listJSON(QUEUE_KIND, QUEUE_INDEX, 200);
   if (!list.ok) return { configured: true, counts: null, code: list.code };
-  const counts = { total: 0, pending: 0, blocked: 0, sent: 0, refunds: 0, payouts: 0 };
+  const counts = { total: 0, pending: 0, blocked: 0, sent: 0, manual_sent: 0, refunds: 0, payouts: 0 };
   for (const r of list.values) {
     counts.total += 1;
     if (counts[r.status] !== undefined) counts[r.status] += 1;
@@ -201,6 +363,8 @@ async function queueForUser(deps, uid, type) {
 
 module.exports = {
   enqueue, recordAttempt, markSent, markBlocked, queueCounts, queueForUser,
+  setPayoutAddress, markManualSent, manualPayQueue,
+  isTerminalStatus, validPayoutAddress, validTxid, amountStroops,
   acquirePayoutLock, releasePayoutLock, PAYOUT_LOCK_TTL_MS,
   publicQueueRecord, storeOf, QUEUE_INDEX, QUEUE_KIND,
 };

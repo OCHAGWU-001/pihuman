@@ -89,7 +89,7 @@ in Vercel Logs (`PI_ADMIN_ALERT`) + the admin status snapshot. The configured st
   succeed.
 - **Refund/payout queue (`api/_queue.js`):** one durable record per
   idempotency key (`refund-<paymentId>`, `payout-<missionId>`) with
-  status (`pending`/`blocked`/`sent`), attempts, amount, item, payment
+  status (`pending`/`blocked`/`sent`/`manual_sent`), attempts, amount, item, payment
   ids, network, blocker code and timestamps. The recipient uid is stored
   server-side only so retries pay the right Pioneer; it never appears in
   logs, alerts, client responses or admin status (admin sees queue
@@ -98,3 +98,44 @@ in Vercel Logs (`PI_ADMIN_ALERT`) + the admin status snapshot. The configured st
   their own sanitized refund queue records, merged into the local refund
   list on any device; `POST /api/refunds` is the same verified automatic
   refund flow as `POST /api/payments/refund-request`.
+
+## Manual payout fallback + voluntary public payout address
+
+While Pi outgoing-wallet approval is blocked, automatic App-to-User
+payouts/refunds stay queued (`pending`/`blocked`) and Isaac can pay the
+recipient **manually from the receiving (WRP) wallet**, then mark the
+queue record paid so automatic retries can never double-pay it.
+
+- **Voluntary public address:** at claim/proof (completer) or on the
+  refund-retry button (refund recipient), the Pioneer may optionally
+  enter their **public** Pi address (`G...`, 56 chars, checksum-validated
+  server-side). It is sent with their Pi token, tied server-side to the
+  uid from `GET /v2/me`, and stored private on the mission/queue record.
+  It never appears in public mission lists, logs, `PI_ADMIN_ALERT`
+  payloads or admin-status summaries; the owner sees only their own
+  masked address (`GABC...WXYZ`). **Never enter a seed phrase, secret
+  seed (`S...`), passphrase or OTP** — seeds are rejected, not stored.
+  The completer can update it later (`POST /api/missions`
+  `action=payout-address`, claimant only) until the payout is paid.
+- **Manual queue (admin only):** `GET /api/admin/manual-payouts` with
+  header `x-admin-secret: <ADMIN_SECRET>` lists pending/blocked
+  payouts/refunds with idempotency key, kind, item, exact amount and the
+  recipient's full voluntary public address (the one place it is
+  returned; still never uid/seed/secret). Without the secret: 403.
+- **Mark paid manually:** after sending the manual payment from the
+  receiving (WRP) wallet, `POST /api/admin/manual-payouts`
+  `{idempotencyKey, txid, amount, payoutAddress}` (admin secret header;
+  `txid` = 64-hex chain tx, `amount` must match the queued amount
+  exactly, `payoutAddress` = address actually paid to, checked against
+  the address on file). Under the same distributed payout lock automatic
+  payouts hold, the record atomically becomes `manual_sent` with
+  txid/time; re-marking with the same txid is idempotent, a conflicting
+  txid/amount is refused, and automatic payout/refund retries then treat
+  it as sent and never execute again. The mission shows paid manually;
+  the recipient sees `refund_sent_manual`/`manual_sent` with their own
+  txid and masked address. A `manual_payout_sent` admin alert is logged
+  with allowlisted fields only (app/kind/amount/payment ids/txid/code/
+  network/time — no uid, no address). Manual marking requires the
+  durable store; without it the endpoint refuses (503) rather than fake
+  a paid record. Check the manual queue immediately before sending a
+  manual payment and mark it paid promptly afterwards.

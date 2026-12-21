@@ -29,7 +29,7 @@ test('alert payload is allowlisted: no uid/wallet/seed/token can leak', async ()
   assert.match(lines[0], /^PI_ADMIN_ALERT \{/);
   const payload = JSON.parse(lines[0].slice('PI_ADMIN_ALERT '.length));
   assert.deepEqual(Object.keys(payload).sort(),
-    ['amount', 'app', 'code', 'event', 'kind', 'network', 'paymentId', 'refundPaymentId', 'timestamp', 'type']);
+    ['amount', 'app', 'code', 'event', 'kind', 'network', 'paymentId', 'refundPaymentId', 'timestamp', 'txid', 'type']);
   assert.equal(payload.event, 'refund_pending');
   assert.equal(payload.amount, 0.105);
   assert.equal(payload.timestamp, '2026-12-21T11:00:00.000Z');

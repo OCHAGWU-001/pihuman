@@ -51,18 +51,48 @@ function fakeUpstash() {
       if (script.includes('hm-queue-patch-v1')) {
         if (!kv.has(ekey)) return null;
         const rec = JSON.parse(kv.get(ekey)); const patch = JSON.parse(args[0]);
-        if (rec.status === 'sent' && patch.status && patch.status !== 'sent') return kv.get(ekey);
+        if (rec.status === 'sent' || rec.status === 'manual_sent') return kv.get(ekey);
         Object.assign(rec, patch, { updatedAt: args[1] });
         kv.set(ekey, JSON.stringify(rec)); return kv.get(ekey);
       }
       if (script.includes('hm-queue-attempt-v1')) {
         if (!kv.has(ekey)) return null;
         const rec = JSON.parse(kv.get(ekey));
-        if (rec.status === 'sent') return kv.get(ekey);
+        if (rec.status === 'sent' || rec.status === 'manual_sent') return kv.get(ekey);
         rec.attempts = (Number(rec.attempts) || 0) + 1;
         rec.status = 'pending'; rec.code = null;
         rec.lastAttemptAt = args[0]; rec.updatedAt = args[0];
         kv.set(ekey, JSON.stringify(rec)); return kv.get(ekey);
+      }
+      if (script.includes('hm-queue-address-v1')) {
+        if (!kv.has(ekey)) return JSON.stringify({ ok: false, code: 'queue_record_missing' });
+        const rec = JSON.parse(kv.get(ekey));
+        if (String(rec.uid || '') !== args[1]) return JSON.stringify({ ok: false, code: 'payout_address_uid_mismatch', record: rec });
+        if (rec.status === 'sent' || rec.status === 'manual_sent') {
+          if (rec.payoutAddress === args[0]) return JSON.stringify({ ok: true, changed: false, record: rec });
+          return JSON.stringify({ ok: false, code: 'queue_already_paid', record: rec });
+        }
+        const changed = rec.payoutAddress !== args[0];
+        rec.payoutAddress = args[0]; rec.payoutAddressUpdatedAt = args[2]; rec.updatedAt = args[2];
+        kv.set(ekey, JSON.stringify(rec));
+        return JSON.stringify({ ok: true, changed, record: rec });
+      }
+      if (script.includes('hm-queue-manual-v1')) {
+        if (!kv.has(ekey)) return JSON.stringify({ ok: false, code: 'queue_record_missing' });
+        const rec = JSON.parse(kv.get(ekey));
+        const want = Number(args[1]);
+        const have = Math.floor((Number(rec.amount) || 0) * 10000000 + 0.5);
+        if (rec.status === 'sent' || rec.status === 'manual_sent') {
+          if (rec.txid === args[0] && have === want) return JSON.stringify({ ok: true, changed: false, record: rec });
+          return JSON.stringify({ ok: false, code: 'manual_mark_conflict', record: rec });
+        }
+        if (rec.status !== 'pending' && rec.status !== 'blocked') return JSON.stringify({ ok: false, code: 'manual_mark_conflict', record: rec });
+        if (have !== want) return JSON.stringify({ ok: false, code: 'manual_amount_mismatch', record: rec });
+        if (args[3] !== '' && rec.payoutAddress !== args[3]) return JSON.stringify({ ok: false, code: 'manual_address_mismatch', record: rec });
+        rec.status = 'manual_sent'; rec.txid = args[0]; rec.code = 'manual_payout_sent';
+        rec.sentAt = args[2]; rec.manualSentAt = args[2]; rec.updatedAt = args[2];
+        kv.set(ekey, JSON.stringify(rec));
+        return JSON.stringify({ ok: true, changed: true, record: rec });
       }
       throw new Error('unknown EVAL script');
     }
@@ -256,6 +286,6 @@ test('admin status includes store configured + queue counts, no uid/records', as
   assert.equal(res.body.store.configured, true);
   assert.equal(res.body.config.storeConfigured, true);
   assert.deepEqual(res.body.queue.counts,
-    { total: 1, pending: 1, blocked: 0, sent: 0, refunds: 1, payouts: 0 });
+    { total: 1, pending: 1, blocked: 0, sent: 0, manual_sent: 0, refunds: 1, payouts: 0 });
   assert.doesNotMatch(JSON.stringify(res.body), /uid-owner|refund-pay-9/);
 });
