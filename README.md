@@ -30,7 +30,7 @@ Outside Pi Browser the app runs in clearly-labelled **demo mode**: seed missions
 Docs: Payments https://developers.minepi.com/docs/accept-payment/Payments · Platform API https://developers.minepi.com/docs/api-reference/PlatformAPI · Build an App https://developers.minepi.com/docs/build-first-app/BuildAnApp · Mainnet listing https://developers.minepi.com/docs/build-first-app/MainnetListing · Production https://developers.minepi.com/docs/build-first-app/Production · Trademark https://minepi.com/blog/pi-trademark-usage/
 
 ## Architecture
-Vanilla HTML/CSS/JS (low-end Android + slow-network friendly, no framework, system fonts) + Vercel serverless functions in `api/` + `logic.js` shared/tested core (filters, validation, anti-scam terms, fee, reputation, status transitions). State is localStorage in this MVP; production roadmap: hosted DB (e.g. Supabase free tier) for missions/proof/reputation, object storage for proof media, moderation queue, notifications via Pi in-app notifications scope.
+Vanilla HTML/CSS/JS (low-end Android + slow-network friendly, no framework, system fonts) + Vercel serverless functions in `api/` + `logic.js` shared/tested core (filters, validation, anti-scam terms, fee, reputation, status transitions). State is localStorage by default, with an optional Upstash Redis store (below) for cross-device missions, claimant capture and the durable refund/payout queue; roadmap: object storage for proof media, moderation queue, notifications via Pi in-app notifications scope.
 
 ## Deploy (free, no card)
 1. **Vercel Hobby** (recommended): import repo, set env `PI_API_KEY`, `ADMIN_SECRET`, deploy. Domain must NOT start with “pi”.
@@ -63,3 +63,45 @@ No database: every verified refund request and payout outcome emits one structur
 Optional push alerts: set env `ADMIN_ALERT_WEBHOOK_URL` (Production and Preview separately in Vercel env settings, never committed) to an HTTPS webhook Isaac controls (chat/automation endpoint). The same JSON is POSTed with a 3s timeout; a webhook failure never blocks or changes a refund/payout. Unset = logs only.
 
 Live status snapshot: `GET https://humanmissions.vercel.app/api/admin/status` (Mainnet) or `GET https://humanmissions-sandbox.vercel.app/api/admin/status` (Testnet), header `x-admin-secret: <ADMIN_SECRET value>` (value stays in Vercel env / Isaac's hands, never in chat or repo). Returns network, outgoing wallet configured/seed-valid/masked address/balance when Horizon answers, incomplete App-to-User payments count/total/ids/amounts/status, and whether the alert webhook is configured. No secrets, uids or full addresses are returned; without the secret it returns 403.
+
+## Cross-device missions, refund/payout queue + optional Upstash store
+
+With no store configured the app works exactly as before: missions/refunds
+are device-local (`localStorage`) and refund/payout outcomes are visible
+in Vercel Logs (`PI_ADMIN_ALERT`) + the admin status snapshot. Configuring
+the optional store turns on shared records:
+
+- **Store:** Upstash Redis via its REST API (`api/_store.js`), server env
+  only: `UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN`. Setup:
+  create a free Upstash Redis database, copy its REST URL + token into
+  Vercel env, redeploy. **Use separate databases per environment** — one
+  database for **Production (Mainnet)** values scoped to Production in
+  Vercel, and a different database for **Preview (Testnet)** scoped to
+  Preview — so Mainnet and Testnet records can never mix (keys are also
+  network-namespaced as a second guard). Never commit the token or expose
+  it to the client. If Redis is unreachable/times out (3s), endpoints
+  answer `stored:false` and the client falls back to local records; a
+  store outage never blocks or fakes a payment.
+- **Missions (`GET/POST /api/missions`):** the board merges server
+  missions with local demo/local-only missions. Creating a server mission
+  requires Pi sign-in and verifies the original funded User-to-App payment
+  with Pi (payer, kind, missionId, on-chain verified, reward + 5% fee)
+  before it appears on other devices. Claim captures the claimant's Pi uid
+  server-side from `GET /v2/me` (never from the request body); proof must
+  come from that claimant; poster approval triggers the automatic
+  App-to-User payout of the reward to the captured uid. If the outgoing
+  wallet is not ready the mission stays `approved_pending_payout` and
+  approving again retries the same queued payout — it can never
+  double-pay and is never marked paid before the chain tx + Pi completion
+  succeed.
+- **Refund/payout queue (`api/_queue.js`):** one durable record per
+  idempotency key (`refund-<paymentId>`, `payout-<missionId>`) with
+  status (`pending`/`blocked`/`sent`), attempts, amount, item, payment
+  ids, network, blocker code and timestamps. The recipient uid is stored
+  server-side only so retries pay the right Pioneer; it never appears in
+  logs, alerts, client responses or admin status (admin sees queue
+  **counts** only, plus `store.configured`).
+- **Refunds cross-device (`GET /api/refunds`):** a signed-in Pioneer gets
+  their own sanitized refund queue records, merged into the local refund
+  list on any device; `POST /api/refunds` is the same verified automatic
+  refund flow as `POST /api/payments/refund-request`.

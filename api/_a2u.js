@@ -239,6 +239,27 @@ function makePayoutHandler(config, depsOverride) {
       return json(res, 400, { error: 'idempotencyKey required (8-64 chars: letters, digits, : _ -). Reuse the same key on retry so a payout can never double-send.' });
     }
     const kind = body.kind === 'refund' ? `${config.kind}_refund` : config.kind;
+    // Durable queue record (optional Upstash store): same idempotencyKey
+    // converges retries; uid stays server-only. No store -> logs-only.
+    const queue = require('./_queue');
+    const qd = { store: depsOverride && depsOverride.store, env,
+      fetch: depsOverride && depsOverride.fetch, now: depsOverride && depsOverride.now };
+    const enq = await queue.enqueue(qd, { idempotencyKey,
+      type: body.kind === 'refund' ? 'refund' : 'payout', amount,
+      itemId: String(itemId), paymentId: body.paymentId || null,
+      uid: String(uid), kind }).catch(() => ({ stored: false, code: 'store_unavailable' }));
+    const stored = Boolean(enq.stored);
+    if (enq.conflict) {
+      return json(res, 409, { error: 'Idempotency key already used for a different payout. Refusing to pay twice.',
+        code: 'idempotency_key_conflict', payoutSent: false, stored });
+    }
+    if (enq.record && enq.record.status === 'sent') {
+      return json(res, 200, { ok: true, payoutSent: true, alreadySent: true, stored,
+        queueStatus: 'sent', attempts: enq.record.attempts,
+        paymentId: enq.record.payoutPaymentId, txid: enq.record.txid,
+        amount, network: enq.record.network });
+    }
+    await queue.recordAttempt(qd, idempotencyKey).catch(() => {});
     try {
       const deps = depsOverride || {
         pi: require('./_pi').pi,
@@ -248,19 +269,34 @@ function makePayoutHandler(config, depsOverride) {
       const result = await serialized(() => executePayout({
         config, deps, input: { itemId: String(itemId), amount, uid: String(uid), idempotencyKey, kind },
       }));
+      const marked = await queue.markSent(qd, idempotencyKey, {
+        payoutPaymentId: result.paymentId, txid: result.txid,
+        network: result.network, code: 'payout_sent' }).catch(() => null);
       await require('./_admin').emitAdminAlert('payout_sent', {
         app: config.app, amount, paymentId: result.paymentId,
         code: 'payout_sent', network: result.network, kind,
       }, (depsOverride && depsOverride.alertDeps) || { env }).catch(() => {});
-      return json(res, 200, result);
+      // Never return wallet addresses to the caller.
+      const { fromAddress, toAddress, ...safe } = result;
+      return json(res, 200, Object.assign(safe, { stored,
+        queueStatus: stored ? 'sent' : null,
+        attempts: marked && marked.record ? marked.record.attempts : null }));
     } catch (e) {
+      const marked = await queue.markBlocked(qd, idempotencyKey, {
+        code: e.code || 'payout_failed',
+        payoutPaymentId: (e.extra && e.extra.paymentId) || null,
+        network: (e.extra && e.extra.network) || null }).catch(() => null);
       await require('./_admin').emitAdminAlert('payout_pending', {
         app: config.app, amount, paymentId: (e.extra && e.extra.paymentId) || null,
         code: e.code || 'payout_failed',
         network: (e.extra && e.extra.network) || null, kind,
       }, (depsOverride && depsOverride.alertDeps) || { env }).catch(() => {});
+      const extra = Object.assign({}, e.extra || {});
+      delete extra.fromAddress; delete extra.toAddress; delete extra.balance;
       return json(res, e.status || 500, Object.assign(
-        { error: e.message, code: e.code || 'payout_failed', payoutSent: false }, e.extra || {}));
+        { error: e.message, code: e.code || 'payout_failed', payoutSent: false, stored,
+          queueStatus: stored ? 'blocked' : null,
+          attempts: marked && marked.record ? marked.record.attempts : null }, extra));
     }
   };
 }
