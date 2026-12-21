@@ -104,9 +104,15 @@ function initPi(){
   return piInitPromise;
 }
 async function onIncompletePayment(payment){
-  if(payment?.transaction?.txid){ await fetch('/api/payments/complete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paymentId:payment.identifier,txid:payment.transaction.txid})}).catch(()=>{}); }
+  if(payment?.transaction?.txid){ await paymentPost('/api/payments/complete',{paymentId:payment.identifier,txid:payment.transaction.txid}).catch(()=>{}); }
 }
+let authInFlight=null;
 async function ensurePiAuth(){
+  if(authInFlight) return authInFlight;
+  authInFlight=ensurePiAuthOnce().finally(()=>{authInFlight=null;});
+  return authInFlight;
+}
+async function ensurePiAuthOnce(){
   if(!window.Pi) return false;
   if(accessToken) return true;
   // A restored username is not an auth session: accessToken is memory-only,
@@ -131,29 +137,74 @@ async function signIn(){
   else toast('Pi sign-in failed. Please try again in Pi Browser.');
 }
 $('#authBtn').onclick=signIn;
+// Payment smoothness: Pi SDK retries approval/completion callbacks roughly
+// every 10s on failure, so server calls must be retry-safe and a transient
+// failure must never settle the funding promise while the Pi overlay is
+// still open (the user could still pay and lose the item).
+let paymentInFlight=false;
+async function paymentPost(path,body){
+  const retryable=[408,425,429,500,502,503,504];
+  let lastErr=null;
+  for(let attempt=0;attempt<3;attempt++){
+    try{
+      const ctrl=typeof AbortController!=='undefined'?new AbortController():null;
+      const timer=ctrl?setTimeout(()=>ctrl.abort(),10000):null;
+      let res;
+      try{
+        res=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json',...(accessToken?{Authorization:`Bearer ${accessToken}`}:{})},body:JSON.stringify(body),signal:ctrl?ctrl.signal:undefined});
+      }finally{ if(timer)clearTimeout(timer); }
+      if(res.ok) return res;
+      const err=new Error('Server approval/completion failed ('+res.status+')'); err.status=res.status;
+      if(!retryable.includes(res.status)) throw err;
+      lastErr=err;
+    }catch(e){
+      if(e&&e.status&&!retryable.includes(e.status)) throw e;
+      lastErr=e;
+    }
+    if(attempt<2) await new Promise(r=>setTimeout(r,attempt?1500:600));
+  }
+  throw lastErr||new Error('Payment server call failed');
+}
 async function fundMission(m){
   const amount=L.fundingAmount(m.reward);
   if(!window.Pi){ toast(`Demo funding simulated: ${amount} Pi (reward + 5% fee). Real funding in Pi Browser.`); return {ok:true,demo:true,amount}; }
+  if(paymentInFlight){ toast('A Pi payment is already in progress — finish or cancel it first.'); return {ok:false}; }
   if(!await ensurePiAuth()){ toast('Pi sign-in is required to fund this mission. Nothing was posted.'); return {ok:false}; }
+  paymentInFlight=true;
   return new Promise((resolve)=>{
-    let paymentId=null;
-    Pi.createPayment({amount,memo:`Fund mission: ${m.title}`.slice(0,120),metadata:{missionId:m.id,kind:'mission_funding'}},{
-      onReadyForServerApproval: async pid=>{ paymentId=pid;
-        try{
-          const res=await fetch('/api/payments/approve',{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${accessToken}`},body:JSON.stringify({paymentId:pid})});
-          if(!res.ok) throw new Error('Server approval failed ('+res.status+')');
-        }catch(e){ console.error(e); toast('Payment approval failed — mission not funded.'); resolve({ok:false}); }
-      },
-      onReadyForServerCompletion: async (pid,txid)=>{
-        try{
-          const res=await fetch('/api/payments/complete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paymentId:pid,txid})});
-          if(!res.ok) throw new Error('Server completion failed ('+res.status+')');
-          resolve({ok:true,paymentId:pid,txid,amount,network:sandbox?'testnet':'mainnet'});
-        }catch(e){ console.error(e); toast('Payment completion could not be confirmed — mission not posted.'); resolve({ok:false}); }
-      },
-      onCancel:()=>{toast('Payment cancelled — mission not funded.');resolve({ok:false});},
-      onError:(e)=>{console.error(e);toast('Payment error — mission not funded.');resolve({ok:false});}
-    });
+    let settled=false, txidSeen=null;
+    const settle=(val)=>{ if(settled) return; settled=true; paymentInFlight=false; resolve(val); };
+    const paidPending=(pid,txid)=>settle({ok:true,paymentId:pid,txid,amount,network:sandbox?'testnet':'mainnet',completionPending:true});
+    try{
+      Pi.createPayment({amount,memo:`Fund mission: ${m.title}`.slice(0,120),metadata:{missionId:m.id,kind:'mission_funding'}},{
+        onReadyForServerApproval: async pid=>{
+          // Never settle here: SDK retries this callback ~every 10s and the
+          // user may still complete payment in the Pi overlay.
+          try{ await paymentPost('/api/payments/approve',{paymentId:pid}); }
+          catch(e){ console.error('approval pending',e); }
+        },
+        onReadyForServerCompletion: async (pid,txid)=>{
+          txidSeen=txid;
+          try{
+            await paymentPost('/api/payments/complete',{paymentId:pid,txid});
+            settle({ok:true,paymentId:pid,txid,amount,network:sandbox?'testnet':'mainnet'});
+          }catch(e){
+            // Pi already moved on-chain: keep the item, completion is
+            // finished later via onIncompletePayment on next sign-in.
+            console.error('completion pending',e);
+            toast('Pi paid ✓ Confirmation still syncing — your item is saved.');
+            paidPending(pid,txid);
+          }
+        },
+        onCancel:(pid)=>{ if(txidSeen) return paidPending(pid,txidSeen); toast('Payment cancelled — mission not funded.'); settle({ok:false}); },
+        onError:(e,payment)=>{
+          console.error(e);
+          const txid=payment&&payment.transaction&&payment.transaction.txid;
+          if(txid) return paidPending(payment.identifier,txid);
+          toast('Payment error — nothing was charged. Please try again.'); settle({ok:false});
+        }
+      });
+    }catch(e){ console.error(e); toast('Payment could not start — nothing was charged.'); settle({ok:false}); }
   });
 }
 async function payout(m){
@@ -165,6 +216,9 @@ function fundingNote(){const r=Number(form.reward.value||0);$('#fundingNote').te
 form.reward.addEventListener('input',fundingNote);
 form.addEventListener('submit',async e=>{
   e.preventDefault();
+  const btn=form.querySelector('[type="submit"]'); if(btn&&btn.disabled) return;
+  if(btn){btn.disabled=true;btn.textContent='Processing…';}
+  try{
   const m=Object.fromEntries(new FormData(form).entries()); m.reward=Number(m.reward);
   const v=L.validateMission(m);
   if(!v.ok){$('#formMsg').textContent=v.errors.join(' ');return;}
@@ -176,6 +230,7 @@ form.addEventListener('submit',async e=>{
   missions.unshift(m); save(); refreshFilters(); render(); form.reset(); fundingNote();
   $('#formMsg').textContent='Mission live on the board 🎉'; toast('Mission posted 🌍');
   document.querySelector('#board').scrollIntoView({behavior:'smooth'});
+  }finally{ if(btn){btn.disabled=false;btn.textContent='Create mission & fund with Pi';} }
 });
 if(user)$('#authBtn').textContent='@'+user.username;
 refreshFilters(); render(); fundingNote(); initPi();
