@@ -29,10 +29,19 @@ function render(){
    <div><span class="pill">${esc(m.category)}</span> ${m.demo?'<span class="pill demo">DEMO</span>':''} <span class="pill">${esc(m.status)}</span></div>
    <h3>${esc(m.title)}</h3><p>${esc(m.description)}</p>
    <div class="meta">📍 ${esc(m.city)}, ${esc(m.country)}<br>🗣️ ${esc(m.language)} · ⏰ ${esc(m.deadline||'')}</div>
-   <div class="cardFoot"><span class="price">${m.reward} Pi</span><button class="btn small" data-open="${m.id}">View mission</button></div></article>`).join('');
+   <div class="cardFoot"><span class="price">${m.reward} Pi</span><span><button class="btn small" data-open="${m.id}">View mission</button>${L.canDeleteLocalMission(m,user?.username)?` <button class="btn small ghost" data-delete="${m.id}">Delete</button>`:''}</span></div></article>`).join('');
  $('#empty').hidden=list.length>0; $('#statMissions').textContent=missions.length;
  document.querySelectorAll('[data-open]').forEach(b=>b.onclick=()=>openMission(b.dataset.open));
+ document.querySelectorAll('[data-delete]').forEach(b=>b.onclick=()=>deleteMission(b.dataset.delete));
  renderProfile();
+}
+function deleteMission(id){
+ const m=missions.find(x=>x.id===id);
+ if(!L.canDeleteLocalMission(m,user?.username)) return toast('Only your own unclaimed local mission can be deleted.');
+ if(!confirm(`Delete “${m.title}” from this device? This does not refund or cancel any Pi payment already made.`)) return;
+ missions=missions.filter(x=>x.id!==id); save(); refreshFilters(); render();
+ const d=$('#detailDialog'); if(d.open) d.close();
+ toast('Mission deleted from this device.');
 }
 function renderProfile(){
  const done=missions.filter(m=>m.status==='paid').length;
@@ -53,6 +62,7 @@ function openMission(id){
  else if(m.status==='claimed') a.innerHTML=`<label><strong>Submit proof</strong><textarea id="proofText" rows="3" placeholder="Describe proof: photo taken at place + time, prices seen, translation…"></textarea></label><input type="file" id="proofFile" accept="image/*,audio/*"><button class="btn primary wide" id="proofBtn">Submit proof</button>`;
  else if(m.status==='submitted') a.innerHTML=`<button class="btn primary wide" id="approveBtn">Approve proof & release Pi</button><p class="muted">Poster approval triggers App-to-User Pi payout on Mainnet. Demo mode simulates it.</p>`;
  else a.innerHTML=`<p class="proof">Status: ${esc(m.status)}</p>`;
+ if(L.canDeleteLocalMission(m,user?.username)){const del=document.createElement('button');del.className='btn ghost wide';del.textContent='Delete my local mission';del.onclick=()=>deleteMission(id);a.appendChild(del);}
  const claim=$('#claimBtn'); if(claim)claim.onclick=()=>{m.status='claimed';save();render();openMission(id);toast('Mission claimed. Go be the verified human 🌍');};
  const proof=$('#proofBtn'); if(proof)proof.onclick=()=>{const t=$('#proofText').value.trim();const f=$('#proofFile').files[0];if(t.length<10&&!f)return toast('Add proof text or a photo first.');m.proof=t+(f?` [file: ${f.name}]`:'');m.status='submitted';save();render();openMission(id);toast('Proof submitted for approval ✓');};
  const appr=$('#approveBtn'); if(appr)appr.onclick=async()=>{await payout(m);m.status='paid';save();render();openMission(id);toast('Approved. Pioneer paid in Pi 🎉 (demo simulated outside Pi Browser)');};
