@@ -9,4 +9,4 @@ test('only own unclaimed local mission can be deleted',()=>{
  assert.equal(L.canDeleteLocalMission({id:'m-1',status:'claimed',poster:'@9JA360'},'9JA360'),false);
  assert.equal(L.canDeleteLocalMission({id:'m-1',status:'open',poster:'@other'},'9JA360'),false);
 });
-test('delete control confirms refund request, not instant',()=>{assert.match(app,/data-delete/);assert.match(app,/request a refund/);assert.match(app,/NOT instant and NOT automatic/);assert.match(app,/missions=missions\.filter/);});
+test('delete control confirms refund request, not instant',()=>{assert.match(app,/data-delete/);assert.match(app,/request a refund/);assert.match(app,/sent automatically/);assert.match(app,/Approve automatic refund/);assert.match(app,/missions=missions\.filter/);});
